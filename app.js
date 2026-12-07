@@ -306,7 +306,8 @@ function viewIdag() {
       </div>
       <div class="bar"><i style="width:${adherence(p)}%"></i></div>
     </section>
-    ${coachCard()}
+    ${gptCard()}
+    ${coachCard(p, type, e)}
     ${due ? `<div class="banner"><div><b>Avstämning vecka ${due}</b><br><span class="muted">Väg dig och mät midjan.</span></div><button data-act="checkin" data-w="${due}">Gör nu</button></div>` : ''}
     <section class="card today ${cls}">
       <div class="type">Idag</div>
@@ -528,8 +529,8 @@ function b64enc(str) {
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(bin);
 }
-async function gh(path, { method = 'GET', body, raw = false } = {}) {
-  const res = await fetch(`https://api.github.com/repos/${syncCfg.repo}/contents/${path}`, {
+async function gh(path, { method = 'GET', body, raw = false, api = false } = {}) {
+  const res = await fetch(`https://api.github.com/repos/${syncCfg.repo}/${api ? '' : 'contents/'}${path}`, {
     method,
     cache: 'no-store',
     headers: {
@@ -560,7 +561,32 @@ async function pullCoach() {
   if (d) { const j = JSON.parse(d); coach.daily = j.days || []; coach.updated = j.updated || null; }
   if (a) coach.activities = JSON.parse(a).activities || [];
   if (r) coach.report = JSON.parse(r);
+  // Förslag från ChatGPT: öppna issues med etiketten "forslag". Kräver att token även har Issues-behörighet;
+  // saknas den fungerar resten av synken ändå.
+  try {
+    const list = await gh('issues?labels=forslag&state=open&sort=created&direction=desc&per_page=3', { api: true });
+    coach.gpt = (list || []).filter(i => !i.pull_request).map(i => ({ number: i.number, title: i.title, body: i.body || '', created: i.created_at }));
+    coach.gptError = null;
+  } catch (e) {
+    coach.gptError = e.message;
+  }
   saveCoach();
+}
+async function closeGpt(number) {
+  await gh(`issues/${number}`, { api: true, method: 'PATCH', body: { state: 'closed', state_reason: 'completed' } });
+  coach.gpt = (coach.gpt || []).filter(x => x.number !== number);
+  saveCoach();
+}
+function gptCard() {
+  const g = (coach.gpt || [])[0];
+  if (!syncOn() || !g) return '';
+  const ageDays = diffDays(ds(new Date(g.created)), today());
+  if (ageDays > 3) return '';
+  return `<section class="card sugg" style="--c:var(--blue)">
+    <div class="cm-top"><h3 style="margin:0">Från ChatGPT</h3><span class="lvl">${ageDays === 0 ? 'idag' : ageDays === 1 ? 'igår' : fmtDate(ds(new Date(g.created)))}</span></div>
+    <div class="sg-title">${esc(g.title.replace(/^förslag[^:]*:\s*/i, ''))}</div>
+    <div class="md">${md(g.body)}</div>
+    <div class="row"><button class="btn2" data-act="gptDone" data-n="${g.number}">Klar</button></div></section>`;
 }
 async function syncNow({ quiet = false } = {}) {
   if (!syncOn() || syncBusy) return;
@@ -610,36 +636,104 @@ const latestDay = () => [...coach.daily].reverse().find(r => r.sleep_min != null
 const avgOf = (rows, k) => { const v = rows.map(r => r[k]).filter(x => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
 const GTYPE = t => (t || '').includes('running') ? 'Löpning' : (t || '').includes('strength') ? 'Styrka' : (t || '').includes('cycling') ? 'Cykel' : (t || '').includes('walking') ? 'Promenad' : (t || 'Pass').replace(/_/g, ' ');
 
-function coachCard() {
-  if (!syncOn()) return '';
+/* ---------- Träningsförslag ----------
+   Regelbaserat: återhämtning från Garmin (senaste natten + 7-dagarssnitt) avgör hur hårt,
+   cykeln i appen avgör vad. Grönt = kör som planerat, gult = lättare, rött = vila/promenad. */
+function recovery() {
+  const days = coach.daily;
+  if (!days.length) return null;
   const g = latestDay();
-  const r = coach.report;
-  if (!g && !r) return `<section class="card"><h3>Coach</h3><p class="muted" style="margin:0">Ingen data hämtad än.</p><div class="row"><button class="btn2" data-act="syncNow">Synka nu</button></div></section>`;
-  // Rapportens sammanfattningsrad "**Idag:** …", annars första innehållsraden efter rubriken om rekommendation
-  let firstRec = '';
-  if (r) {
-    const lines = r.markdown.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    firstRec = lines.find(l => /^\**idag:?\**:?/i.test(l)) || '';
-    if (!firstRec) {
-      const i = lines.findIndex(l => /rekommendation/i.test(l));
-      if (i >= 0) firstRec = /rekommendation[^:]*:\**\s*\S/i.test(lines[i]) ? lines[i] : (lines[i + 1] || '');
+  if (!g || diffDays(g.date, today()) > 1) return { stale: true, g };
+  const prev7 = days.filter(x => x.date < g.date).slice(-7);
+  const rhr7 = avgOf(prev7, 'resting_hr'), sleep7 = avgOf(prev7, 'sleep_min');
+  const red = [], yellow = [];
+  const R = g.training_readiness, A = g.acwr, S = g.sleep_min, H = g.hrv_last_night, HW = g.hrv_weekly_avg;
+  if (R != null) (R < 25 ? red : R < 50 ? yellow : []).push(`beredskap ${R}`);
+  if (A != null) (A > 1.5 ? red : A > 1.3 ? yellow : []).push(`belastningskvot ${fmtN(A, 1)}`);
+  if (S != null) (S < 300 ? red : S < 390 ? yellow : []).push(`sömn ${Math.floor(S / 60)}:${pad(S % 60)} h`);
+  if (H != null && HW) (H < HW * 0.8 ? red : H < HW * 0.9 ? yellow : []).push(`HRV ${H} (snitt ${HW})`);
+  if (g.resting_hr != null && rhr7 != null && g.resting_hr >= rhr7 + 5) (g.resting_hr >= rhr7 + 8 ? red : yellow).push(`vilopuls ${g.resting_hr} (snitt ${fmtN(rhr7, 0)})`);
+  if (['LOW', 'POOR'].includes(g.hrv_status)) yellow.push('HRV-status låg');
+  // Ett enskilt rött värde ger gult; två röda eller rött + flera gula ger rött.
+  const level = red.length >= 2 || (red.length === 1 && yellow.length >= 2) ? 'red' : red.length || yellow.length ? 'yellow' : 'green';
+  return { level, reasons: [...red, ...yellow], g, sleep7 };
+}
+
+function suggestion(p, type) {
+  const rec = recovery();
+  const level = rec && !rec.stale ? rec.level : 'green';
+  const done = doneEntries(p);
+  const lastOf = t => done.filter(e => e.type === t).slice(-1)[0];
+  const out = { level, reasons: rec?.reasons || [], stale: !rec || rec.stale, title: '', lines: [] };
+
+  if (type === 'run') {
+    const runs = done.filter(e => e.type === 'run');
+    const lastQ = [...runs].reverse().findIndex(e => e.kind && e.kind !== 'easy');
+    const easySinceQ = lastQ === -1 ? runs.length : lastQ;
+    const lastQKind = lastQ === -1 ? null : runs[runs.length - 1 - lastQ].kind;
+    const okLoad = !rec || rec.stale || rec.g.acwr == null || rec.g.acwr <= 1.2;
+    if (level === 'red') {
+      out.title = 'Vila eller promenad';
+      out.lines = ['20–30 min promenad i lugnt tempo, eller helt vila.', 'Markera dagen som vila, så väntar löprundan till i morgon.'];
+    } else if (level === 'yellow') {
+      out.title = 'Kort och lugn löpning';
+      out.lines = ['20–30 min mycket lugnt, du ska kunna prata hela tiden (zon 1–2).', 'Känns det tungt efter 10 min: gå hem eller växla till promenad.'];
+    } else if (easySinceQ >= 2 && okLoad) {
+      if (lastQKind === 'interval') {
+        out.title = 'Tempopass';
+        out.lines = ['10 min lugn uppvärmning.', '2 × 8 min i tempofart (ansträngt men kontrollerat, RPE 7) med 3 min jogg emellan.', '5–10 min lugn nedjogg.'];
+      } else {
+        out.title = 'Intervaller';
+        out.lines = ['10 min lugn uppvärmning.', '6 × 2 min snabbt (RPE 8) med 2 min lugn jogg emellan.', '5–10 min lugn nedjogg.'];
+      }
+    } else {
+      out.title = 'Lugn löpning';
+      out.lines = ['30–40 min i pratfart (zon 2).', 'Avsluta gärna med 4 × 20 s stegringar om benen känns pigga.'];
     }
-    firstRec = firstRec.replace(/^[-*•]\s+/, '');
+  } else {
+    const last = lastOf(type);
+    const r0 = last?.rounds;
+    const hardLast = last?.rpe != null && last.rpe >= 9;
+    if (level === 'red') {
+      out.title = 'Vila eller rörlighet';
+      out.lines = ['Hoppa över kettlebellpasset idag.', '10–15 min lätt rörlighet eller en promenad räcker.'];
+    } else if (level === 'yellow') {
+      out.title = `${TYPES[type].label}, lugnare`;
+      out.lines = [r0 ? `Sikta på ${Math.max(1, r0 - 1)}–${r0} rundor (förra: ${r0}).` : 'Kör i lugnt tempo, fokus på teknik.', 'Håll RPE runt 6–7 och ta gärna lite längre vila.', type === 'B' ? 'Lugnare swings, inga maxförsök.' : 'Hoppa över halos och uppercuts om det känns tungt.'];
+    } else {
+      out.title = TYPES[type].label;
+      out.lines = [r0 ? (hardLast ? `Sikta på ${r0} rundor igen (förra var tung, RPE ${last.rpe}).` : `Sikta på ${r0 + 1} rundor (förra: ${r0}).`) : 'Sikta på 4–5 rundor med bra teknik.', 'Vila 60 s mellan rundorna, teknik före antal.'];
+    }
   }
-  return `<section class="card coachmini" data-act="tab" data-tab="coach">
-    <div class="cm-top"><h3 style="margin:0">Coach</h3><span class="muted">${r ? fmtDate(r.date) : ''}</span></div>
-    ${g ? `<div class="cm-row">
+  return out;
+}
+const LEVEL = { green: ['var(--green)', 'Grönt'], yellow: ['var(--orange)', 'Gult'], red: ['var(--red)', 'Rött'] };
+
+function coachCard(p, type, entry) {
+  if (!syncOn() || !p) return '';
+  const g = latestDay();
+  if (!g) return `<section class="card"><h3>Förslag idag</h3><p class="muted" style="margin:0">Ingen Garmin-data hämtad än.</p><div class="row"><button class="btn2" data-act="syncNow">Synka nu</button></div></section>`;
+  const metrics = `<div class="cm-row">
       <div><b style="color:${readyColor(g.training_readiness)}">${g.training_readiness ?? '–'}</b><small>beredskap</small></div>
       <div><b>${g.sleep_min != null ? Math.floor(g.sleep_min / 60) + ':' + pad(g.sleep_min % 60) : '–'}</b><small>sömn</small></div>
       <div><b>${g.hrv_last_night ?? '–'}</b><small>HRV</small></div>
-      <div><b>${g.body_battery_wake ?? '–'}</b><small>Body Battery</small></div></div>` : ''}
-    ${firstRec ? `<p class="note" style="margin-top:12px">${esc(firstRec.replace(/[#*_]/g, '').trim())}</p>` : ''}
-    <p class="note" style="margin-top:8px;color:var(--orange)">Läs dagens rapport →</p></section>`;
+      <div><b>${g.acwr != null ? fmtN(g.acwr, 1) : '–'}</b><small>belastning</small></div></div>`;
+  if (entry) {
+    return `<section class="card coachmini" data-act="tab" data-tab="coach"><div class="cm-top"><h3 style="margin:0">Återhämtning</h3></div>${metrics}</section>`;
+  }
+  const s = suggestion(p, type);
+  const [col, lab] = LEVEL[s.level];
+  return `<section class="card coachmini sugg" style="--c:${col}" data-act="tab" data-tab="coach">
+    <div class="cm-top"><h3 style="margin:0">Förslag idag</h3><span class="lvl">${s.stale ? 'Garmin-data saknas' : lab}</span></div>
+    <div class="sg-title">${esc(s.title)}</div>
+    <ul class="sg">${s.lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>
+    ${s.reasons.length ? `<p class="note" style="margin-top:8px">Därför: ${esc(s.reasons.join(', '))}.</p>` : s.stale ? '<p class="note" style="margin-top:8px">Förslaget bygger bara på cykeln. Synka eller kontrollera Garmin-hämtningen.</p>' : '<p class="note" style="margin-top:8px">Återhämtningen ser bra ut.</p>'}
+    ${metrics}</section>`;
 }
 
 function viewCoach() {
   if (!syncOn()) {
-    return `<h2>Coach</h2><section class="card"><p class="muted" style="margin-top:0">Koppla appen till din Garmin-coach för att se morgonrapporten, sömn, HRV och träningsbelastning här, och för att coachen ska se dina pass.</p>
+    return `<h2>Coach</h2><section class="card"><p class="muted" style="margin-top:0">Koppla appen till ditt Garmin-datarepo för att få träningsförslag efter din återhämtning, och se sömn, HRV och träningsbelastning här.</p>
       <button class="btn" style="--c:var(--text)" data-act="tab" data-tab="installningar">Ställ in synk</button></section>`;
   }
   const r = coach.report;
@@ -660,7 +754,9 @@ function viewCoach() {
 
   return `<div class="calhead"><h2>Coach</h2><button class="btn2" style="flex:none" data-act="syncNow">${syncBusy ? 'Synkar…' : 'Synka'}</button></div>
     ${syncCfg.lastError ? `<div class="banner"><div><b>Synkfel</b><br><span class="muted">${esc(syncCfg.lastError)}</span></div><button data-act="tab" data-tab="installningar">Åtgärda</button></div>` : ''}
-    <section class="card report">${r ? `<div class="muted" style="font-size:13px">Morgonrapport · ${fmtDate(r.date)}</div><div class="md">${md(r.markdown)}</div>` : '<p class="muted" style="margin:0">Ingen morgonrapport än. Den skrivs varje morgon av din Garmin-coach.</p>'}</section>
+    ${gptCard()}
+    ${(() => { const p = active(); if (!p || dayOf(p) < 1) return ''; const x = plan(p)[dayOf(p) - 1]; return coachCard(p, x.entry?.status === 'done' ? x.entry.type : x.planned, x.entry); })()}
+    ${r ? `<section class="card report"><div class="muted" style="font-size:13px">Rapport · ${fmtDate(r.date)}</div><div class="md">${md(r.markdown)}</div></section>` : ''}
     ${g ? `<div class="tiles">
       <div class="tile"><div class="v" style="color:${readyColor(g.training_readiness)}">${g.training_readiness ?? '–'}</div><div class="k">Träningsberedskap${g.training_readiness_level ? ' · ' + (READY_TXT[g.training_readiness_level] || g.training_readiness_level) : ''}</div></div>
       <div class="tile"><div class="v">${g.sleep_min != null ? Math.floor(g.sleep_min / 60) + ':' + pad(g.sleep_min % 60) : '–'}<small>h</small></div><div class="k">Sömn${g.sleep_score != null ? ' · poäng ' + g.sleep_score : ''}</div></div>
@@ -688,7 +784,8 @@ function viewCoach() {
 
 function syncSettings() {
   return `<section class="card"><h3>Synk med Garmin-coach</h3>
-    <p class="muted" style="margin-top:0">Ange ditt eget privata datarepo och en GitHub-token som bara har åtkomst till det repot (Contents: Read and write). Token sparas bara på den här enheten.</p>
+    <p class="muted" style="margin-top:0">Ange ditt eget privata datarepo och en GitHub-token som bara har åtkomst till det repot (Contents: Read and write, och Issues: Read and write för förslag från ChatGPT). Token sparas bara på den här enheten.</p>
+    ${syncOn() && coach.gptError ? `<p class="note" style="color:var(--orange)">Förslag från ChatGPT kan inte hämtas: ${esc(coach.gptError)}. Ge token behörigheten Issues: Read and write.</p>` : ''}
     <label class="lbl">Datarepo (ägare/repo)</label><input id="sRepo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="användarnamn/Hybrid84-data" value="${esc(syncCfg.repo)}">
     <label class="lbl">Token</label><input id="sToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${syncCfg.token ? '•••••••• (sparad)' : 'github_pat_…'}">
     <div class="row"><button class="btn2" data-act="saveSync">Spara och synka</button>${syncOn() ? '<button class="btn2 danger" data-act="forgetSync">Koppla från</button>' : ''}</div>
@@ -1063,6 +1160,10 @@ const ACTS = {
   },
   import: () => $('#importFile').click(),
   syncNow: () => syncNow(),
+  gptDone: async el => {
+    try { await closeGpt(+el.dataset.n); render(); toast('Markerat som klart'); }
+    catch (e) { toast('Kunde inte markera: ' + e.message); }
+  },
   saveSync: () => {
     const repo = $('#sRepo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
     const tok = $('#sToken').value.trim();

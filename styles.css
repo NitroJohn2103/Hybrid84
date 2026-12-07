@@ -262,3 +262,8 @@ h3 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
 .md ul, .md ol { margin: 6px 0; padding-left: 20px; }
 .md li { margin: 3px 0; }
 .md b { color: var(--text); }
+.sugg { border-left: 4px solid var(--c); }
+.sugg .lvl { color: var(--c); font-weight: 700; font-size: 13px; }
+.sg-title { font-size: 20px; font-weight: 800; margin-top: 10px; }
+.sg { margin: 8px 0 0; padding-left: 18px; }
+.sg li { margin: 4px 0; }
