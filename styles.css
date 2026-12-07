@@ -31,7 +31,11 @@ input, textarea, select {
   padding: 12px 14px; width: 100%; outline: none;
 }
 input:focus, textarea:focus { border-color: #55555f; }
-input[type=date] { min-height: 48px; }
+/* iOS ger datumfältet en egen minsta bredd som spräcker kortet */
+input[type=date] { -webkit-appearance: none; appearance: none; display: block; min-width: 0; max-width: 100%; min-height: 48px; text-align: left; }
+input[type=date]::-webkit-date-and-time-value { text-align: left; }
+/* Statusfältet är genomskinligt i hemskärmsläget: täck det så att innehållet inte syns under klockan */
+body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: var(--safe-t); background: var(--bg); z-index: 45; }
 textarea { resize: vertical; }
 
 #view {

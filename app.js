@@ -11,8 +11,9 @@ const CYCLE = ['A', 'run', 'B', 'run'];
 const TYPES = {
   A: { label: 'Pass A', sub: 'Överkropp och mage', short: 'A' },
   B: { label: 'Pass B', sub: 'Ben, bål och puls', short: 'B' },
-  run: { label: 'Löpning', sub: 'Lugn distanslöpning, normalt 4–6 km', short: 'Löp' },
+  run: { label: 'Löpning', sub: 'Lugnt, intervaller eller tempo', short: 'Löp' },
 };
+const RUN_KINDS = { easy: 'Lugnt', interval: 'Intervaller', tempo: 'Tempo' };
 const DEFAULT_TEMPLATES = {
   A: [
     { name: 'Enarmsrodd', reps: '10 per arm' },
@@ -73,7 +74,7 @@ function normalize(r) {
     ...d, ...r,
     templates: { ...d.templates, ...(r.templates || {}) },
     settings: { ...d.settings, ...(r.settings || {}) },
-    periods: (r.periods || []).map(p => ({ days: {}, checkins: {}, ...p })),
+    periods: (r.periods || []).map(p => ({ days: {}, checkins: {}, shifts: {}, ...p })),
     measurements: r.measurements || [],
   };
 }
@@ -103,15 +104,26 @@ function plan(p, len = horizon(p)) {
   let ptr = 0;
   const out = [];
   for (let d = 1; d <= len; d++) {
+    ptr += p.shifts?.[d] || 0; // "Byt pass": cykeln hoppar fram från den dagen
     const e = p.days[d] || null;
-    const planned = CYCLE[ptr % 4];
+    const pos = ptr % 4;
+    const planned = CYCLE[pos];
     let state;
     if (e) { state = e.status; if (e.status === 'done') ptr++; }
     else if (d >= t) { state = 'planned'; ptr++; }
     else state = 'missed';
-    out.push({ day: d, date: dateOf(p, d), planned, entry: e, state, isToday: d === t, isFuture: d > t });
+    out.push({ day: d, date: dateOf(p, d), planned, pos, entry: e, state, isToday: d === t, isFuture: d > t });
   }
   return out;
+}
+/* Gör så att dagen får passet `type`: cykeln hoppar fram till närmaste sådant pass. */
+function shiftTo(p, day, type) {
+  const { planned, pos } = plan(p, Math.max(horizon(p), day))[day - 1];
+  if (planned === type) return;
+  let k = 1;
+  while (CYCLE[(pos + k) % 4] !== type) k++;
+  p.shifts = p.shifts || {};
+  p.shifts[day] = ((p.shifts[day] || 0) + k) % 4;
 }
 function doneEntries(p) {
   return Object.entries(p.days)
@@ -209,7 +221,7 @@ function entryLine(e) {
   if (e.status === 'skipped') return { s1: 'Ej genomfört', s2: e.type ? TYPES[e.type].label : '' };
   if (e.type === 'run') {
     const bits = [`${fmtN(e.km, 2)} km`, e.timeSec ? mmss(e.timeSec) : null, e.km && e.timeSec ? `${paceStr(e.km, e.timeSec)} /km` : null, e.hr ? `${e.hr} bpm` : null, e.rpe ? `RPE ${e.rpe}` : null];
-    return { s1: `Löpning · ${bits.filter(Boolean).join(' · ')}`, s2: e.comment || '' };
+    return { s1: `Löpning${e.kind ? ' ' + RUN_KINDS[e.kind].toLowerCase() : ''} · ${bits.filter(Boolean).join(' · ')}`, s2: e.comment || '' };
   }
   const bits = [`${e.rounds ?? 0} rundor`, e.durationSec ? mmss(e.durationSec) : null, e.rpe ? `RPE ${e.rpe}` : null];
   return { s1: `${TYPES[e.type].label} · ${bits.filter(Boolean).join(' · ')}`, s2: e.comment || '' };
@@ -228,6 +240,8 @@ function viewIdag() {
       <div class="cycle"><span class="pill c-a">PASS A</span><span class="pill c-run">LÖP</span><span class="pill c-b">PASS B</span><span class="pill c-run">LÖP</span></div>
       <label class="lbl">Startdatum</label>
       <input type="date" id="startDate" value="${today()}">
+      <label class="lbl">Första passet</label>
+      <div class="chips types" data-req="1" id="firstType">${['A', 'run', 'B'].map(k => `<button type="button" data-val="${k}" class="${k === 'A' ? 'on' : ''}">${TYPES[k].label}</button>`).join('')}</div>
       <button class="btn big" data-act="startPeriod">STARTA</button>
     </section>`;
   }
@@ -255,15 +269,17 @@ function viewIdag() {
       <div class="row"><button class="btn2" data-act="openDay" data-day="${d}">Ändra</button></div>`;
   } else if (type === 'run') {
     body = `<button class="btn big" data-act="logForm" data-day="${d}" data-type="run">REGISTRERA LÖPRUNDA</button>
-      <div class="row"><button class="link" data-act="setStatus" data-day="${d}" data-status="rest">Vilodag idag</button></div>`;
+      <div class="row" style="justify-content:space-between"><button class="link" data-act="switchType" data-day="${d}">Byt pass</button>
+      <button class="link" data-act="setStatus" data-day="${d}" data-status="rest">Vilodag idag</button></div>`;
   } else {
     body = exList(db.templates[type]) + `<button class="btn big" data-act="startWorkout" data-day="${d}" data-type="${type}">STARTA ${TYPES[type].label.toUpperCase()}</button>
       <div class="row" style="justify-content:space-between"><button class="link" data-act="logForm" data-day="${d}" data-type="${type}">Logga utan timer</button>
-      <button class="link" data-act="setStatus" data-day="${d}" data-status="rest">Vilodag idag</button></div>`;
+      <button class="link" data-act="switchType" data-day="${d}">Byt pass</button>
+      <button class="link" data-act="setStatus" data-day="${d}" data-status="rest">Vila</button></div>`;
   }
   const cls = e && e.status !== 'done' ? 'c-' + e.status : (e?.status === 'done' ? 'c-done' : typeClass(type));
   const next = pl[d];
-  const runHint = type === 'run' && !e ? `<p class="sub">Lugnt tempo, 4–6 km. Anpassa efter dagsformen.</p>` : `<p class="sub">${TYPES[type].sub}${type !== 'run' ? ' · 20 min · vila 60 s' : ''}</p>`;
+  const runHint = type === 'run' ? '' : `<p class="sub">${TYPES[type].sub} · 20 min · vila 60 s</p>`;
 
   return BRAND + `
     <section class="card">
@@ -524,7 +540,9 @@ function logForm(pid, day, type) {
   let html = `<h2>${TYPES[type].label}</h2><p class="muted" style="margin:0">Dag ${day} · ${fmtDate(dateOf(p, day))}</p>`;
   if (type === 'run') {
     const sec = prev?.timeSec ?? null;
-    html += `<div class="grid2"><div><label class="lbl">Distans (km)</label><input id="rKm" inputmode="decimal" placeholder="5,0" value="${prev?.km != null ? fmtN(prev.km, 2) : ''}"></div>
+    const kind = prev?.kind || 'easy';
+    html += `<label class="lbl">Typ av löpning</label><div class="chips kind" data-req="1">${Object.entries(RUN_KINDS).map(([k, v]) => `<button type="button" data-val="${k}" class="${k === kind ? 'on' : ''}">${v}</button>`).join('')}</div>
+      <div class="grid2"><div><label class="lbl">Distans (km)</label><input id="rKm" inputmode="decimal" placeholder="5,0" value="${prev?.km != null ? fmtN(prev.km, 2) : ''}"></div>
       <div><label class="lbl">Snittpuls</label><input id="rHr" inputmode="numeric" placeholder="bpm" value="${prev?.hr ?? ''}"></div></div>
       <label class="lbl">Tid</label><div class="grid2"><input id="rMin" inputmode="numeric" placeholder="min" value="${sec != null ? Math.floor(sec / 60) : ''}"><input id="rSec" inputmode="numeric" placeholder="sek" value="${sec != null ? sec % 60 : ''}"></div>
       <div class="pace">Tempo <b id="rPace">–</b> /km</div>
@@ -554,7 +572,7 @@ function saveLog(el) {
     const km = num($('#rKm', s).value);
     if (!km || km <= 0) { toast('Ange distans'); return; }
     const timeSec = Math.round((num($('#rMin', s).value) || 0) * 60 + (num($('#rSec', s).value) || 0));
-    entry = { status: 'done', type, km, timeSec: timeSec || null, hr: num($('#rHr', s).value), rpe: num(readChips(s, '.rpe')), comment: $('#fComment', s).value.trim() };
+    entry = { status: 'done', type, kind: readChips(s, '.kind') || 'easy', km, timeSec: timeSec || null, hr: num($('#rHr', s).value), rpe: num(readChips(s, '.rpe')), comment: $('#fComment', s).value.trim() };
   } else {
     entry = { status: 'done', type, ...readStrength(s), exercises: prev?.status === 'done' && prev.type === type && prev.exercises ? prev.exercises : clone(db.templates[type]) };
   }
@@ -731,13 +749,26 @@ const ACTS = {
   tab: el => { tab = el.dataset.tab; if (tab !== 'kalender') calPid = null; render(); window.scrollTo(0, 0); },
   startPeriod: () => {
     const sd = $('#startDate')?.value || today();
-    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, startDate: sd, createdAt: Date.now(), days: {}, checkins: {} };
+    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, startDate: sd, createdAt: Date.now(), days: {}, checkins: {}, shifts: {} };
+    shiftTo(p, 1, readChips(document, '#firstType') || 'A');
     db.periods.push(p); db.activePeriodId = p.id; save(); render();
     navigator.storage?.persist?.();
   },
+  switchType: el => {
+    const p = active(), day = +el.dataset.day;
+    const cur = plan(p, Math.max(horizon(p), day))[day - 1].planned;
+    sheet(`<h2>Byt pass</h2><p class="muted" style="margin:0">Dag ${day}. Cykeln fortsätter därifrån.</p>
+      <label class="lbl">Pass</label>${typeChips(cur)}
+      <button class="btn big" data-act="saveSwitch" data-day="${day}">BYT</button>`);
+  },
+  saveSwitch: el => {
+    const p = active(), day = +el.dataset.day;
+    shiftTo(p, day, readChips(el.closest('.sheet'), '.types'));
+    save(); closeSheet(); render();
+  },
   newPeriod: () => {
     if (!confirm('Starta en ny period från idag? Den nuvarande sparas i historiken.')) return;
-    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, startDate: today(), createdAt: Date.now(), days: {}, checkins: {} };
+    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, startDate: today(), createdAt: Date.now(), days: {}, checkins: {}, shifts: {} };
     db.periods.push(p); db.activePeriodId = p.id; save();
     tab = 'idag'; render(); toast('Ny period startad');
   },
