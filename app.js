@@ -306,7 +306,6 @@ function viewIdag() {
       </div>
       <div class="bar"><i style="width:${adherence(p)}%"></i></div>
     </section>
-    ${gptCard()}
     ${coachCard(p, type, e)}
     ${due ? `<div class="banner"><div><b>Avstämning vecka ${due}</b><br><span class="muted">Väg dig och mät midjan.</span></div><button data-act="checkin" data-w="${due}">Gör nu</button></div>` : ''}
     <section class="card today ${cls}">
@@ -561,46 +560,58 @@ async function pullCoach() {
   if (d) { const j = JSON.parse(d); coach.daily = j.days || []; coach.updated = j.updated || null; }
   if (a) coach.activities = JSON.parse(a).activities || [];
   if (r) coach.report = JSON.parse(r);
-  // Förslag från ChatGPT: öppna issues med etiketten "forslag". Kräver att token även har Issues-behörighet;
-  // saknas den fungerar resten av synken ändå.
+  saveCoach();
+}
+
+/* Coachförslag (t.ex. från ChatGPT): öppna issues med etiketten "forslag" i datarepot.
+   Hämtas separat från resten av synken, så att ett fel i uppladdningen inte stoppar dem och
+   så att de kan hämtas varje gång appen öppnas. Kräver Issues: Read på token. */
+async function pullSuggestions() {
   try {
-    const list = await gh('issues?labels=forslag&state=open&sort=created&direction=desc&per_page=3', { api: true });
+    const list = await gh('issues?labels=forslag&state=open&sort=created&direction=desc&per_page=10', { api: true });
     coach.gpt = (list || []).filter(i => !i.pull_request).map(i => ({ number: i.number, title: i.title, body: i.body || '', created: i.created_at }));
     coach.gptError = null;
   } catch (e) {
-    coach.gptError = e.message;
+    coach.gptError = /behörighet/.test(e.message) ? 'token saknar behörigheten Issues' : e.message;
   }
+  coach.gptFetched = Date.now();
   saveCoach();
 }
+let sugBusy = false;
+async function refreshSuggestions() {
+  if (!syncOn() || sugBusy || syncBusy || !navigator.onLine) return;
+  if (Date.now() - (coach.gptFetched || 0) < 15000) return; // skydd mot dubbelanrop vid snabba app-byten
+  sugBusy = true;
+  try { await pullSuggestions(); } finally {
+    sugBusy = false;
+    if (!$('.sheet-bg') && !W && ['coach', 'idag'].includes(tab)) render();
+  }
+}
+/* Vilket datum ett förslag gäller: datumet i rubriken ("Förslag 2026-12-07: …"), annars dagen det skapades. */
+const sugDate = g => (g.title.match(/\d{4}-\d{2}-\d{2}/) || [])[0] || ds(new Date(g.created));
+/* Senaste öppna coachförslaget för idag, eller null. */
+const todaysSuggestion = () => (coach.gpt || [])
+  .filter(g => sugDate(g) === today())
+  .sort((a, b) => b.created.localeCompare(a.created))[0] || null;
 async function closeGpt(number) {
   await gh(`issues/${number}`, { api: true, method: 'PATCH', body: { state: 'closed', state_reason: 'completed' } });
   coach.gpt = (coach.gpt || []).filter(x => x.number !== number);
   saveCoach();
-}
-function gptCard() {
-  const g = (coach.gpt || [])[0];
-  if (!syncOn() || !g) return '';
-  const ageDays = diffDays(ds(new Date(g.created)), today());
-  if (ageDays > 3) return '';
-  return `<section class="card sugg" style="--c:var(--blue)">
-    <div class="cm-top"><h3 style="margin:0">Från ChatGPT</h3><span class="lvl">${ageDays === 0 ? 'idag' : ageDays === 1 ? 'igår' : fmtDate(ds(new Date(g.created)))}</span></div>
-    <div class="sg-title">${esc(g.title.replace(/^förslag[^:]*:\s*/i, ''))}</div>
-    <div class="md">${md(g.body)}</div>
-    <div class="row"><button class="btn2" data-act="gptDone" data-n="${g.number}">Klar</button></div></section>`;
 }
 async function syncNow({ quiet = false } = {}) {
   if (!syncOn() || syncBusy) return;
   if (!navigator.onLine) { if (!quiet) toast('Ingen uppkoppling'); return; }
   syncBusy = true;
   clearTimeout(pushTimer);
+  const errors = [];
   try {
-    await pushApp();
-    await pullCoach();
-    syncCfg.lastSync = Date.now(); syncCfg.lastError = null;
-    if (!quiet) toast('Synkat');
-  } catch (e) {
-    syncCfg.lastError = e.message || String(e);
-    if (!quiet) toast('Synk misslyckades: ' + syncCfg.lastError);
+    // Varje steg för sig: ett fel i ett steg ska inte stoppa de andra.
+    try { await pushApp(); } catch (e) { errors.push(e.message || String(e)); }
+    try { await pullCoach(); } catch (e) { errors.push(e.message || String(e)); }
+    await pullSuggestions();
+    syncCfg.lastSync = Date.now();
+    syncCfg.lastError = errors.length ? [...new Set(errors)].join('; ') : null;
+    if (!quiet) toast(errors.length ? 'Synk misslyckades: ' + syncCfg.lastError : 'Synkat');
   } finally {
     syncBusy = false; saveSync();
     if (!$('.sheet-bg') && !W && ['coach', 'idag', 'installningar'].includes(tab)) render();
@@ -723,12 +734,28 @@ function coachCard(p, type, entry) {
   }
   const s = suggestion(p, type);
   const [col, lab] = LEVEL[s.level];
+  const statusTxt = s.stale ? 'Garmin-data saknas' : lab;
+  const why = s.reasons.length ? `Därför: ${esc(s.reasons.join(', '))}.` : s.stale ? 'Förslaget bygger bara på cykeln. Synka eller kontrollera Garmin-hämtningen.' : 'Återhämtningen ser bra ut.';
+  const c = todaysSuggestion();
+  if (c) {
+    // Coachens förslag går före den automatiska regeln. Garmins status visas separat under.
+    return `<section class="card sugg" style="--c:var(--blue)">
+      <div class="cm-top"><h3 style="margin:0">Förslag idag</h3><span class="lvl">Coach</span></div>
+      <div class="sg-title">${esc(c.title.replace(/^förslag[^:]*:\s*/i, '') || 'Coachens förslag')}</div>
+      <div class="md">${md(c.body)}</div>
+      <div class="row"><button class="btn2" data-act="gptDone" data-n="${c.number}">Klar</button></div>
+      <div class="garmin-status" style="--c:${col}" data-act="tab" data-tab="coach">
+        <div class="cm-top"><span class="muted" style="font-size:13px;font-weight:600">Garmin-status</span><span class="lvl">${statusTxt}</span></div>
+        <p class="note" style="margin-top:4px">${why}</p>
+        ${metrics}</div></section>`;
+  }
+  const gptNote = coach.gptError ? `<p class="note" style="margin-top:8px;color:var(--orange)">Coachförslag kunde inte hämtas: ${esc(coach.gptError)}.</p>` : '';
   return `<section class="card coachmini sugg" style="--c:${col}" data-act="tab" data-tab="coach">
-    <div class="cm-top"><h3 style="margin:0">Förslag idag</h3><span class="lvl">${s.stale ? 'Garmin-data saknas' : lab}</span></div>
+    <div class="cm-top"><h3 style="margin:0">Förslag idag</h3><span class="lvl">${statusTxt}</span></div>
     <div class="sg-title">${esc(s.title)}</div>
     <ul class="sg">${s.lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>
-    ${s.reasons.length ? `<p class="note" style="margin-top:8px">Därför: ${esc(s.reasons.join(', '))}.</p>` : s.stale ? '<p class="note" style="margin-top:8px">Förslaget bygger bara på cykeln. Synka eller kontrollera Garmin-hämtningen.</p>' : '<p class="note" style="margin-top:8px">Återhämtningen ser bra ut.</p>'}
-    ${metrics}</section>`;
+    <p class="note" style="margin-top:8px">${why}</p>
+    ${gptNote}${metrics}</section>`;
 }
 
 function viewCoach() {
@@ -754,7 +781,6 @@ function viewCoach() {
 
   return `<div class="calhead"><h2>Coach</h2><button class="btn2" style="flex:none" data-act="syncNow">${syncBusy ? 'Synkar…' : 'Synka'}</button></div>
     ${syncCfg.lastError ? `<div class="banner"><div><b>Synkfel</b><br><span class="muted">${esc(syncCfg.lastError)}</span></div><button data-act="tab" data-tab="installningar">Åtgärda</button></div>` : ''}
-    ${gptCard()}
     ${(() => { const p = active(); if (!p || dayOf(p) < 1) return ''; const x = plan(p)[dayOf(p) - 1]; return coachCard(p, x.entry?.status === 'done' ? x.entry.type : x.planned, x.entry); })()}
     ${r ? `<section class="card report"><div class="muted" style="font-size:13px">Rapport · ${fmtDate(r.date)}</div><div class="md">${md(r.markdown)}</div></section>` : ''}
     ${g ? `<div class="tiles">
@@ -1269,6 +1295,7 @@ document.addEventListener('visibilitychange', () => {
     if (!$('.sheet-bg') && !W) render();
     if (W?.phase === 'running') { tick(); wake(true); }
     maybeSync();
+    refreshSuggestions(); // nya coachförslag varje gång appen återaktiveras, oavsett 10-minutersgränsen
   } else if (pushTimer && syncOn()) {
     syncNow({ quiet: true }); // skicka osynkade ändringar innan appen hamnar i bakgrunden
   }
@@ -1278,6 +1305,7 @@ window.addEventListener('online', maybeSync);
 render();
 if (W) renderW();
 maybeSync();
+refreshSuggestions();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
