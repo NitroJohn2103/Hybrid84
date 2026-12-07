@@ -74,7 +74,7 @@ function normalize(r) {
     ...d, ...r,
     templates: { ...d.templates, ...(r.templates || {}) },
     settings: { ...d.settings, ...(r.settings || {}) },
-    periods: (r.periods || []).map(p => ({ days: {}, checkins: {}, shifts: {}, ...p })),
+    periods: (r.periods || []).map(p => ({ days: {}, checkins: {}, shifts: {}, extras: {}, ...p })),
     measurements: r.measurements || [],
   };
 }
@@ -112,7 +112,9 @@ function plan(p, len = horizon(p)) {
     if (e) { state = e.status; if (e.status === 'done') ptr++; }
     else if (d >= t) { state = 'planned'; ptr++; }
     else state = 'missed';
-    out.push({ day: d, date: dateOf(p, d), planned, pos, entry: e, state, isToday: d === t, isFuture: d > t });
+    const extras = p.extras?.[d] || [];
+    ptr += extras.length; // extra pass samma dag räknas som genomförda pass i cykeln
+    out.push({ day: d, date: dateOf(p, d), planned, pos, entry: e, extras, state, isToday: d === t, isFuture: d > t });
   }
   return out;
 }
@@ -126,10 +128,19 @@ function shiftTo(p, day, type) {
   p.shifts[day] = ((p.shifts[day] || 0) + k) % 4;
 }
 function doneEntries(p) {
-  return Object.entries(p.days)
-    .map(([k, e]) => ({ day: +k, ...e }))
+  const main = Object.entries(p.days).map(([k, e]) => ({ day: +k, ...e }));
+  const extra = Object.entries(p.extras || {}).flatMap(([k, list]) => list.map((e, i) => ({ day: +k, x: i, ...e })));
+  return [...main, ...extra]
     .filter(e => e.status === 'done')
-    .sort((a, b) => a.day - b.day);
+    .sort((a, b) => a.day - b.day || (a.x ?? -1) - (b.x ?? -1));
+}
+/* x saknas = dagens huvudpass, 'new' = nytt extrapass, tal = befintligt extrapass */
+const getEntry = (p, day, x) => (x == null || x === '' ? p.days[day] : x === 'new' ? null : p.extras?.[day]?.[+x]) || null;
+function putEntry(p, day, x, entry) {
+  if (x == null || x === '') { p.days[day] = entry; return; }
+  p.extras = p.extras || {};
+  const list = p.extras[day] || (p.extras[day] = []);
+  if (x === 'new') list.push(entry); else list[+x] = entry;
 }
 function totals(p, uptoDay = Infinity) {
   const t = { a: 0, b: 0, strength: 0, runs: 0, km: 0, sec: 0, rounds: [] };
@@ -226,6 +237,11 @@ function entryLine(e) {
   const bits = [`${e.rounds ?? 0} rundor`, e.durationSec ? mmss(e.durationSec) : null, e.rpe ? `RPE ${e.rpe}` : null];
   return { s1: `${TYPES[e.type].label} · ${bits.filter(Boolean).join(' · ')}`, s2: e.comment || '' };
 }
+const extrasHtml = (p, day, list, edit = false) => (list || []).map((x, i) => {
+  const l = entryLine(x);
+  return `<div class="summary"><div class="s1">+ ${esc(l.s1)}</div>${l.s2 ? `<div class="s2">${esc(l.s2)}</div>` : ''}
+    ${edit ? `<div class="row"><button class="btn2" data-act="logForm" data-pid="${p.id}" data-day="${day}" data-type="${x.type}" data-x="${i}">Redigera</button><button class="btn2 danger" data-act="delExtra" data-pid="${p.id}" data-day="${day}" data-x="${i}">Ta bort</button></div>` : ''}</div>`;
+}).join('');
 const summaryBox = e => { const l = entryLine(e); return `<div class="summary"><div class="s1">${esc(l.s1)}</div>${l.s2 ? `<div class="s2">${esc(l.s2)}</div>` : ''}</div>`; };
 
 /* ---------- Vy: Idag ---------- */
@@ -262,8 +278,8 @@ function viewIdag() {
   if (inProgress) {
     body = `<button class="btn big" data-act="openWorkout">FORTSÄTT PASSET</button>`;
   } else if (e?.status === 'done') {
-    body = `<div class="type" style="color:var(--green)">✓ Genomfört</div>${summaryBox(e)}
-      <div class="row"><button class="btn2" data-act="openDay" data-day="${d}">Ändra</button></div>`;
+    body = `<div class="type" style="color:var(--green)">✓ Genomfört</div>${summaryBox(e)}${extrasHtml(p, d, cur.extras)}
+      <div class="row"><button class="btn2" data-act="openDay" data-day="${d}">Ändra</button><button class="btn2" data-act="addExtra" data-pid="${p.id}" data-day="${d}">+ Lägg till pass</button></div>`;
   } else if (e) {
     body = summaryBox(e) + `<p class="note">Nästa pass i cykeln väntar: ${TYPES[cur.planned].label}.</p>
       <div class="row"><button class="btn2" data-act="openDay" data-day="${d}">Ändra</button></div>`;
@@ -324,6 +340,7 @@ function viewKalender() {
       else if (x.state === 'skipped') { cls = 'skipped'; lab = TYPES[ty].short; }
       else if (x.state === 'missed') { cls = 'missed'; lab = '–'; }
       else { cls = ty === 'run' ? 'run' : ty.toLowerCase(); lab = TYPES[ty].short; }
+      if (x.extras.length) lab = x.extras.length === 1 && (lab + TYPES[x.extras[0].type].short).length <= 4 ? `${lab}+${TYPES[x.extras[0].type].short}` : `${lab} +${x.extras.length}`;
       if (x.isFuture) cls += ' future';
       if (x.isToday) cls += ' today';
       grid += `<button class="cell ${cls}" data-act="openDay" data-day="${x.day}" data-pid="${p.id}"><b>${x.day}</b><span>${lab}</span></button>`;
@@ -502,6 +519,8 @@ function openDay(pid, day) {
   if (day <= t) {
     if (e?.status === 'done') {
       html += `<button class="btn" style="--c:var(--text)" data-act="logForm" data-pid="${p.id}" data-day="${day}" data-type="${e.type}">Redigera passet</button>`;
+      if (x.extras.length) html += `<label class="lbl">Extra pass samma dag</label>` + extrasHtml(p, day, x.extras, true);
+      html += `<button class="btn2" style="width:100%;margin-top:10px" data-act="addExtra" data-pid="${p.id}" data-day="${day}">+ Lägg till pass</button>`;
     } else {
       html += `<label class="lbl">Pass</label>${typeChips(chosen)}
         <button class="btn" style="--c:var(--green)" data-act="logChosen" data-pid="${p.id}" data-day="${day}">Markera som genomförd</button>`;
@@ -533,11 +552,11 @@ function readStrength(root) {
   return r;
 }
 
-function logForm(pid, day, type) {
+function logForm(pid, day, type, x) {
   const p = getP(pid);
-  const ex = p.days[day];
+  const ex = getEntry(p, day, x);
   const prev = ex?.status === 'done' && ex.type === type ? ex : null;
-  let html = `<h2>${TYPES[type].label}</h2><p class="muted" style="margin:0">Dag ${day} · ${fmtDate(dateOf(p, day))}</p>`;
+  let html = `<h2>${TYPES[type].label}${x != null && x !== '' ? ' <span class="muted">· extra</span>' : ''}</h2><p class="muted" style="margin:0">Dag ${day} · ${fmtDate(dateOf(p, day))}</p>`;
   if (type === 'run') {
     const sec = prev?.timeSec ?? null;
     const kind = prev?.kind || 'easy';
@@ -551,7 +570,7 @@ function logForm(pid, day, type) {
   } else {
     html += strengthFields(prev || { rounds: 4 }, true);
   }
-  html += `<button class="btn big" style="--c:var(--green)" data-act="saveLog" data-pid="${p.id}" data-day="${day}" data-type="${type}">SPARA</button>`;
+  html += `<button class="btn big" style="--c:var(--green)" data-act="saveLog" data-pid="${p.id}" data-day="${day}" data-type="${type}" data-x="${x ?? ''}">SPARA</button>`;
   const s = sheet(html);
   if (type === 'run') {
     const upd = () => {
@@ -566,7 +585,8 @@ function saveLog(el) {
   const s = el.closest('.sheet');
   const p = getP(el.dataset.pid);
   const day = +el.dataset.day, type = el.dataset.type;
-  const prev = p.days[day];
+  const x = el.dataset.x;
+  const prev = getEntry(p, day, x);
   let entry;
   if (type === 'run') {
     const km = num($('#rKm', s).value);
@@ -576,7 +596,7 @@ function saveLog(el) {
   } else {
     entry = { status: 'done', type, ...readStrength(s), exercises: prev?.status === 'done' && prev.type === type && prev.exercises ? prev.exercises : clone(db.templates[type]) };
   }
-  p.days[day] = { ...entry, date: dateOf(p, day), savedAt: Date.now() };
+  putEntry(p, day, x, { ...entry, date: dateOf(p, day), savedAt: Date.now() });
   save(); closeSheet(); render();
   toast('Sparat');
 }
@@ -650,10 +670,10 @@ const wElapsed = () => wNow() - W.startedAt - W.pausedMs;
 const wRemaining = () => Math.max(0, WORK_SEC * 1000 - wElapsed());
 const wRest = () => (W.restEndsAt ? Math.max(0, W.restEndsAt - wNow()) : 0);
 
-function startWorkout(type, day) {
+function startWorkout(type, day, extra = false) {
   ensureAudio();
   const p = active();
-  W = { periodId: p.id, day, type, exercises: clone(db.templates[type]), phase: 'ready' };
+  W = { periodId: p.id, day, type, extra, exercises: clone(db.templates[type]), phase: 'ready' };
   saveW();
   renderW();
 }
@@ -776,11 +796,36 @@ const ACTS = {
   showCal: el => { calPid = el.dataset.pid; tab = 'kalender'; render(); window.scrollTo(0, 0); },
   saveStart: () => { const v = $('#pStart').value; if (!v) return; active().startDate = v; save(); render(); toast('Startdatum sparat'); },
   openDay: el => openDay(el.dataset.pid, +el.dataset.day),
-  logForm: el => logForm(el.dataset.pid, +el.dataset.day, el.dataset.type),
+  logForm: el => logForm(el.dataset.pid, +el.dataset.day, el.dataset.type, el.dataset.x),
   logChosen: el => logForm(el.dataset.pid, +el.dataset.day, readChips(el.closest('.sheet'), '.types')),
+  addExtra: el => {
+    const p = getP(el.dataset.pid), day = +el.dataset.day;
+    const next = plan(p, Math.max(horizon(p), day + 1))[day].planned; // nästa väntande pass i cykeln
+    sheet(`<h2>Lägg till pass</h2><p class="muted" style="margin:0">Dag ${day} · ${fmtDate(dateOf(p, day))}. Räknas som ett pass i cykeln.</p>
+      <label class="lbl">Pass</label>${typeChips(next)}
+      <button class="btn big" data-act="extraGo" data-pid="${p.id}" data-day="${day}" data-mode="timer">STARTA MED TIMER</button>
+      <button class="btn2" style="width:100%;margin-top:10px" data-act="extraGo" data-pid="${p.id}" data-day="${day}" data-mode="log">Registrera i efterhand</button>`);
+    const upd = s => { const run = readChips(s, '.types') === 'run'; $('[data-mode=timer]', s).hidden = run; $('[data-mode=log]', s).textContent = run ? 'Registrera löprunda' : 'Registrera i efterhand'; };
+    const s = $('.sheet');
+    s.addEventListener('click', () => setTimeout(() => upd(s)));
+    upd(s);
+  },
+  extraGo: el => {
+    const type = readChips(el.closest('.sheet'), '.types');
+    closeSheet();
+    if (el.dataset.mode === 'timer' && type !== 'run') startWorkout(type, +el.dataset.day, true);
+    else logForm(el.dataset.pid, +el.dataset.day, type, 'new');
+  },
+  delExtra: el => {
+    if (!confirm('Ta bort extrapasset?')) return;
+    const p = getP(el.dataset.pid), day = +el.dataset.day;
+    p.extras[day].splice(+el.dataset.x, 1);
+    if (!p.extras[day].length) delete p.extras[day];
+    save(); closeSheet(); render(); toast('Borttaget');
+  },
   saveLog,
   setStatus: el => setStatus(el.dataset.pid, +el.dataset.day, el.dataset.status),
-  clearDay: el => { const p = getP(el.dataset.pid); delete p.days[+el.dataset.day]; save(); closeSheet(); render(); toast('Rensat'); },
+  clearDay: el => { const p = getP(el.dataset.pid); delete p.days[+el.dataset.day]; delete p.extras?.[+el.dataset.day]; save(); closeSheet(); render(); toast('Rensat'); },
   measForm,
   saveMeas: () => {
     const w = num($('#mW').value), m = num($('#mM').value);
@@ -858,7 +903,7 @@ const ACTS = {
     const box = $('#workout');
     const p = getP(W.periodId);
     const f = readStrength(box);
-    p.days[W.day] = { status: 'done', type: W.type, rounds: f.rounds, rpe: f.rpe, comment: f.comment, durationSec: W.durationSec, exercises: W.exercises, date: dateOf(p, W.day), savedAt: Date.now() };
+    putEntry(p, W.day, W.extra ? 'new' : null, { status: 'done', type: W.type, rounds: f.rounds, rpe: f.rpe, comment: f.comment, durationSec: W.durationSec, exercises: W.exercises, date: dateOf(p, W.day), savedAt: Date.now() });
     save(); W = null; saveW(); renderW(); render(); toast('Passet sparat');
   },
   wDiscard: () => { if (!confirm('Kasta passet utan att spara?')) return; W = null; saveW(); renderW(); render(); },
