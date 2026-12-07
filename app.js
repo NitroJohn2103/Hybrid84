@@ -74,7 +74,8 @@ function normalize(r) {
     ...d, ...r,
     templates: { ...d.templates, ...(r.templates || {}) },
     settings: { ...d.settings, ...(r.settings || {}) },
-    periods: (r.periods || []).map(p => ({ days: {}, checkins: {}, shifts: {}, extras: {}, ...p })),
+    periods: (r.periods || []).map(p => ({ days: {}, checkins: {}, shifts: {}, extras: {}, pins: {}, ...p })),
+    coachSeen: r.coachSeen || [],
     measurements: r.measurements || [],
     coachNotes: r.coachNotes || [],
   };
@@ -107,6 +108,11 @@ function plan(p, len = horizon(p)) {
   for (let d = 1; d <= len; d++) {
     ptr += p.shifts?.[d] || 0; // "Byt pass": cykeln hoppar fram från den dagen
     const e = p.days[d] || null;
+    // Coachlåst dag: cykeln hoppar fram till coachens pass (absolut, så det håller även om dagarna
+    // innan blir vila). Gäller inte en dag där ett annat pass redan är genomfört.
+    const pin = p.pins?.[d]?.type;
+    const pinned = !!pin && !(e?.status === 'done' && e.type !== pin);
+    if (pinned) { let k = 0; while (CYCLE[(ptr + k) % 4] !== pin && k < 4) k++; ptr += k; }
     const pos = ptr % 4;
     const planned = CYCLE[pos];
     let state;
@@ -115,7 +121,7 @@ function plan(p, len = horizon(p)) {
     else state = 'missed';
     const extras = p.extras?.[d] || [];
     ptr += extras.length; // extra pass samma dag räknas som genomförda pass i cykeln
-    out.push({ day: d, date: dateOf(p, d), planned, pos, entry: e, extras, state, isToday: d === t, isFuture: d > t });
+    out.push({ day: d, date: dateOf(p, d), planned, pos, entry: e, extras, state, isToday: d === t, isFuture: d > t, coach: pinned });
   }
   return out;
 }
@@ -320,7 +326,7 @@ function viewIdag() {
       <div class="tile"><div class="v">${fmtN(T.km, 1)}<small>km</small></div><div class="k">Total löpdistans</div></div>
       <div class="tile"><div class="v">${adherence(p)}<small>%</small></div><div class="k">Följsamhet</div></div>
     </div>
-    ${next ? `<p class="note" style="text-align:center">Imorgon: ${next.entry?.status === 'rest' ? 'Vila' : TYPES[next.planned].label}</p>` : ''}`;
+    ${next ? `<p class="note" style="text-align:center">Imorgon: ${next.entry?.status === 'rest' ? 'Vila' : TYPES[next.planned].label}${next.coach && !next.entry ? ' (coachens förslag)' : ''}</p>` : ''}`;
 }
 
 /* ---------- Vy: Kalender ---------- */
@@ -345,13 +351,14 @@ function viewKalender() {
       if (x.extras.length) lab = x.extras.length === 1 && (lab + TYPES[x.extras[0].type].short).length <= 4 ? `${lab}+${TYPES[x.extras[0].type].short}` : `${lab} +${x.extras.length}`;
       if (x.isFuture) cls += ' future';
       if (x.isToday) cls += ' today';
+      if (x.coach && x.state === 'planned') cls += ' coach';
       grid += `<button class="cell ${cls}" data-act="openDay" data-day="${x.day}" data-pid="${p.id}"><b>${x.day}</b><span>${lab}</span></button>`;
     }
   }
   const sel = db.periods.length > 1
     ? `<select data-calpid>${db.periods.map(q => `<option value="${q.id}" ${q.id === p.id ? 'selected' : ''}>${esc(q.name)}</option>`).join('')}</select>` : '';
   return `<div class="calhead"><h2>Kalender</h2>${sel}</div>
-    <div class="legend"><span><i style="background:var(--blue)"></i>Pass A</span><span><i style="background:var(--purple)"></i>Pass B</span><span><i style="background:var(--orange)"></i>Löpning</span><span><i style="background:var(--green)"></i>Genomfört</span><span><i style="background:var(--grey)"></i>Vila</span><span><i style="border:1.5px solid var(--red)"></i>Ej genomfört</span></div>
+    <div class="legend"><span><i style="background:var(--blue)"></i>Pass A</span><span><i style="background:var(--purple)"></i>Pass B</span><span><i style="background:var(--orange)"></i>Löpning</span><span><i style="background:var(--green)"></i>Genomfört</span><span><i style="background:var(--grey)"></i>Vila</span><span><i style="border:1.5px solid var(--red)"></i>Ej genomfört</span>${pl.some(x => x.coach && x.state === 'planned') ? '<span><i class="coachdot"></i>Coachens förslag</span>' : ''}</div>
     <div class="cal">${grid}</div>
     <p class="note">Start ${fmtDate(p.startDate)}. Tryck på en dag för att registrera eller ändra. Kalendern växer vecka för vecka.</p>`;
 }
@@ -571,6 +578,7 @@ async function pullSuggestions() {
     const list = await gh('issues?labels=forslag&state=open&sort=created&direction=desc&per_page=10', { api: true });
     coach.gpt = (list || []).filter(i => !i.pull_request).map(i => ({ number: i.number, title: i.title, body: i.body || '', created: i.created_at }));
     coach.gptError = null;
+    if (applySuggestions()) save();
   } catch (e) {
     coach.gptError = /behörighet/.test(e.message) ? 'token saknar behörigheten Issues' : e.message;
   }
@@ -593,6 +601,44 @@ const sugDate = g => (g.title.match(/\d{4}-\d{2}-\d{2}/) || [])[0] || ds(new Dat
 const todaysSuggestion = () => (coach.gpt || [])
   .filter(g => sugDate(g) === today())
   .sort((a, b) => b.created.localeCompare(a.created))[0] || null;
+/* Vilket pass i cykeln ett förslag gäller: "Pass A"/"Pass B" i rubriken eller passnamnet,
+   löpning om garmin-blocket är ett löppass eller rubriken nämner löpning. Annars null (vila m.m.). */
+function sugType(g) {
+  const block = (g.body.match(/```garmin\s*([\s\S]*?)```/) || [])[1];
+  let w = null;
+  try { w = block ? JSON.parse(block) : null; } catch { /* trasigt block: gå på rubriken */ }
+  const txt = `${g.title.replace(/^förslag[^:]*:/i, '')} ${w?.name || ''}`;
+  if (/\bpass\s*a\b/i.test(txt)) return 'A';
+  if (/\bpass\s*b\b/i.test(txt)) return 'B';
+  if (w?.sport === 'running' || /löp|intervall|tempo|jogg/i.test(txt)) return 'run';
+  return null;
+}
+/* Lägger in coachens förslag i kalendern: dagen låses till förslagets pass och cykeln fortsätter
+   därifrån. Varje förslag används en gång (så att "Byt pass" efteråt respekteras). Dagar som redan
+   har ett registrerat pass, och dagar bakåt i tiden, rörs inte. Returnerar true om något ändrats. */
+function applySuggestions() {
+  const p = active();
+  if (!p || !coach.gpt) return false;
+  const t = today();
+  const open = new Set(coach.gpt.map(g => g.number));
+  p.pins = p.pins || {};
+  let changed = false;
+  // Ersatt eller struket förslag för en kommande dag: släpp låsningen.
+  for (const [k, pin] of Object.entries(p.pins)) {
+    if (dateOf(p, +k) > t && !open.has(pin.n) && !p.days[k]) { delete p.pins[k]; changed = true; }
+  }
+  const seen = new Set(db.coachSeen || []);
+  const list = [...coach.gpt].filter(g => !seen.has(g.number))
+    .sort((a, b) => sugDate(a).localeCompare(sugDate(b)) || a.created.localeCompare(b.created));
+  for (const g of list) {
+    seen.add(g.number); changed = true;
+    const date = sugDate(g), type = sugType(g), day = diffDays(p.startDate, date) + 1;
+    if (!type || date < t || day < 1 || p.days[day]) continue;
+    p.pins[day] = { type, n: g.number };
+  }
+  db.coachSeen = [...seen].slice(-100);
+  return changed;
+}
 async function closeGpt(number) {
   await gh(`issues/${number}`, { api: true, method: 'PATCH', body: { state: 'closed', state_reason: 'completed' } });
   coach.gpt = (coach.gpt || []).filter(x => x.number !== number);
@@ -1098,6 +1144,7 @@ const ACTS = {
   },
   saveSwitch: el => {
     const p = active(), day = +el.dataset.day;
+    if (p.pins?.[day]) delete p.pins[day]; // eget val går före coachens låsning
     shiftTo(p, day, readChips(el.closest('.sheet'), '.types'));
     save(); closeSheet(); render();
   },

@@ -131,6 +131,9 @@ h3 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
 .cell.missed { background: transparent; border: 1.5px dashed #444; color: var(--muted); }
 .cell.skipped { background: transparent; border: 1.5px solid var(--red); color: var(--red); }
 .cell.today { outline: 2.5px solid #fff; outline-offset: 2px; opacity: 1; }
+.cell.coach::after, .coachdot { content: ''; width: 7px; height: 7px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1.5px #000; }
+.cell.coach::after { position: absolute; top: 4px; right: 4px; }
+.legend .coachdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; vertical-align: 1px; }
 .calhead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .calhead select { width: auto; padding: 8px 10px; }
 
