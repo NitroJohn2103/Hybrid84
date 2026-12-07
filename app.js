@@ -76,13 +76,14 @@ function normalize(r) {
     settings: { ...d.settings, ...(r.settings || {}) },
     periods: (r.periods || []).map(p => ({ days: {}, checkins: {}, shifts: {}, extras: {}, ...p })),
     measurements: r.measurements || [],
+    coachNotes: r.coachNotes || [],
   };
 }
 function load() {
   try { const r = JSON.parse(localStorage.getItem(KEY)); if (r && r.version) return normalize(r); } catch (e) { /* tom */ }
   return defaults();
 }
-function save() { localStorage.setItem(KEY, JSON.stringify(db)); }
+function save() { localStorage.setItem(KEY, JSON.stringify(db)); schedulePush(); }
 
 let db = load();
 const active = () => db.periods.find(p => p.id === db.activePeriodId) || null;
@@ -305,6 +306,7 @@ function viewIdag() {
       </div>
       <div class="bar"><i style="width:${adherence(p)}%"></i></div>
     </section>
+    ${coachCard()}
     ${due ? `<div class="banner"><div><b>Avstämning vecka ${due}</b><br><span class="muted">Väg dig och mät midjan.</span></div><button data-act="checkin" data-w="${due}">Gör nu</button></div>` : ''}
     <section class="card today ${cls}">
       <div class="type">Idag</div>
@@ -494,6 +496,7 @@ function viewInstallningar() {
       }).join('')}
       <button class="btn" style="--c:var(--text)" data-act="newPeriod">Starta ny period</button>
       <p class="note">Tidigare perioder och all historik sparas.</p></section>
+    ${syncSettings()}
     <section class="card"><h3>Säkerhetskopia</h3>
       <div class="row" style="margin-top:0"><button class="btn2" data-act="export">Exportera JSON</button><button class="btn2" data-act="import">Importera JSON</button></div>
       <input type="file" id="importFile" accept="application/json,.json" hidden>
@@ -503,7 +506,196 @@ function viewInstallningar() {
     <p class="note" style="text-align:center">HYBRID 84 · Ett pass i taget.</p>`;
 }
 
-const VIEWS = { idag: viewIdag, kalender: viewKalender, statistik: viewStatistik, installningar: viewInstallningar };
+/* ---------- Coach-synk ----------
+   Valfri synk mot ett PRIVAT GitHub-repo som varje användare anger själv (ägare/repo + token).
+   Token och repo sparas bara på enheten (egen nyckel, följer inte med i export eller synk).
+   Upp:  app/hybrid84.json      (appens data)
+   Ner:  garmin/daily.json, garmin/activities.json, rapporter/latest.json (skrivs av Garmin Coach) */
+const SKEY = 'hybrid84-sync';
+const CKEY = 'hybrid84-coach';
+const SYNC_EVERY_MS = 10 * 60 * 1000;
+const loadJ = k => { try { return JSON.parse(localStorage.getItem(k)) || null; } catch { return null; } };
+let syncCfg = loadJ(SKEY) || { repo: '', token: '', lastSync: null, lastError: null };
+let coach = loadJ(CKEY) || { daily: [], activities: [], report: null, updated: null };
+const saveSync = () => localStorage.setItem(SKEY, JSON.stringify(syncCfg));
+const saveCoach = () => localStorage.setItem(CKEY, JSON.stringify(coach));
+const syncOn = () => !!(syncCfg.repo && syncCfg.token);
+let syncBusy = false, pushTimer = null;
+
+function b64enc(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+async function gh(path, { method = 'GET', body, raw = false } = {}) {
+  const res = await fetch(`https://api.github.com/repos/${syncCfg.repo}/contents/${path}`, {
+    method,
+    cache: 'no-store',
+    headers: {
+      Authorization: `Bearer ${syncCfg.token}`,
+      Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 404) return null;
+  if (res.status === 401) throw new Error('Token ogiltig eller utgången');
+  if (res.status === 403) throw new Error('Token saknar behörighet till repot');
+  if (!res.ok) throw new Error(`GitHub svarade ${res.status}`);
+  return raw ? res.text() : res.json();
+}
+async function pushApp() {
+  const meta = await gh('app/hybrid84.json');
+  const content = JSON.stringify({ syncedAt: new Date().toISOString(), app: 'HYBRID 84', data: db }, null, 1);
+  await gh('app/hybrid84.json', { method: 'PUT', body: { message: `App ${today()}`, content: b64enc(content), ...(meta?.sha ? { sha: meta.sha } : {}) } });
+}
+async function pullCoach() {
+  const [d, a, r] = await Promise.all([
+    gh('garmin/daily.json', { raw: true }),
+    gh('garmin/activities.json', { raw: true }),
+    gh('rapporter/latest.json', { raw: true }),
+  ]);
+  if (d) { const j = JSON.parse(d); coach.daily = j.days || []; coach.updated = j.updated || null; }
+  if (a) coach.activities = JSON.parse(a).activities || [];
+  if (r) coach.report = JSON.parse(r);
+  saveCoach();
+}
+async function syncNow({ quiet = false } = {}) {
+  if (!syncOn() || syncBusy) return;
+  if (!navigator.onLine) { if (!quiet) toast('Ingen uppkoppling'); return; }
+  syncBusy = true;
+  clearTimeout(pushTimer);
+  try {
+    await pushApp();
+    await pullCoach();
+    syncCfg.lastSync = Date.now(); syncCfg.lastError = null;
+    if (!quiet) toast('Synkat');
+  } catch (e) {
+    syncCfg.lastError = e.message || String(e);
+    if (!quiet) toast('Synk misslyckades: ' + syncCfg.lastError);
+  } finally {
+    syncBusy = false; saveSync();
+    if (!$('.sheet-bg') && !W && ['coach', 'idag', 'installningar'].includes(tab)) render();
+  }
+}
+function schedulePush() {
+  if (!syncOn()) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(() => syncNow({ quiet: true }), 4000);
+}
+const maybeSync = () => { if (syncOn() && Date.now() - (syncCfg.lastSync || 0) > SYNC_EVERY_MS) syncNow({ quiet: true }); };
+
+/* Enkel och säker markdown: rubriker, listor, fetstil, kursiv. All text escapas först. */
+function md(src) {
+  const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/(^|[\s(])_(.+?)_(?=[\s).,!?]|$)/g, '$1<i>$2</i>').replace(/(^|[\s(])\*(?!\s)(.+?)\*(?=[\s).,!?]|$)/g, '$1<i>$2</i>');
+  let out = '', list = null;
+  const close = () => { if (list) { out += `</${list}>`; list = null; } };
+  for (const line of String(src || '').split(/\r?\n/)) {
+    let m;
+    if ((m = line.match(/^(#{1,4})\s+(.*)/))) { close(); const h = Math.min(4, m[1].length + 2); out += `<h${h}>${inline(m[2])}</h${h}>`; }
+    else if ((m = line.match(/^\s*[-*•]\s+(.*)/))) { if (list !== 'ul') { close(); out += '<ul>'; list = 'ul'; } out += `<li>${inline(m[1])}</li>`; }
+    else if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { if (list !== 'ol') { close(); out += '<ol>'; list = 'ol'; } out += `<li>${inline(m[1])}</li>`; }
+    else if (!line.trim() || /^\s*(-{3,}|\*{3,})\s*$/.test(line)) close();
+    else { close(); out += `<p>${inline(line)}</p>`; }
+  }
+  close();
+  return out;
+}
+
+const READY_TXT = { PRIME: 'Topp', HIGH: 'Hög', MODERATE: 'Måttlig', LOW: 'Låg', POOR: 'Mycket låg' };
+const readyColor = s => (s == null ? 'var(--muted)' : s >= 60 ? 'var(--green)' : s >= 40 ? 'var(--orange)' : 'var(--red)');
+const latestDay = () => [...coach.daily].reverse().find(r => r.sleep_min != null || r.training_readiness != null) || coach.daily[coach.daily.length - 1] || null;
+const avgOf = (rows, k) => { const v = rows.map(r => r[k]).filter(x => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+const GTYPE = t => (t || '').includes('running') ? 'Löpning' : (t || '').includes('strength') ? 'Styrka' : (t || '').includes('cycling') ? 'Cykel' : (t || '').includes('walking') ? 'Promenad' : (t || 'Pass').replace(/_/g, ' ');
+
+function coachCard() {
+  if (!syncOn()) return '';
+  const g = latestDay();
+  const r = coach.report;
+  if (!g && !r) return `<section class="card"><h3>Coach</h3><p class="muted" style="margin:0">Ingen data hämtad än.</p><div class="row"><button class="btn2" data-act="syncNow">Synka nu</button></div></section>`;
+  // Rapportens sammanfattningsrad "**Idag:** …", annars första innehållsraden efter rubriken om rekommendation
+  let firstRec = '';
+  if (r) {
+    const lines = r.markdown.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    firstRec = lines.find(l => /^\**idag:?\**:?/i.test(l)) || '';
+    if (!firstRec) {
+      const i = lines.findIndex(l => /rekommendation/i.test(l));
+      if (i >= 0) firstRec = /rekommendation[^:]*:\**\s*\S/i.test(lines[i]) ? lines[i] : (lines[i + 1] || '');
+    }
+    firstRec = firstRec.replace(/^[-*•]\s+/, '');
+  }
+  return `<section class="card coachmini" data-act="tab" data-tab="coach">
+    <div class="cm-top"><h3 style="margin:0">Coach</h3><span class="muted">${r ? fmtDate(r.date) : ''}</span></div>
+    ${g ? `<div class="cm-row">
+      <div><b style="color:${readyColor(g.training_readiness)}">${g.training_readiness ?? '–'}</b><small>beredskap</small></div>
+      <div><b>${g.sleep_min != null ? Math.floor(g.sleep_min / 60) + ':' + pad(g.sleep_min % 60) : '–'}</b><small>sömn</small></div>
+      <div><b>${g.hrv_last_night ?? '–'}</b><small>HRV</small></div>
+      <div><b>${g.body_battery_wake ?? '–'}</b><small>Body Battery</small></div></div>` : ''}
+    ${firstRec ? `<p class="note" style="margin-top:12px">${esc(firstRec.replace(/[#*_]/g, '').trim())}</p>` : ''}
+    <p class="note" style="margin-top:8px;color:var(--orange)">Läs dagens rapport →</p></section>`;
+}
+
+function viewCoach() {
+  if (!syncOn()) {
+    return `<h2>Coach</h2><section class="card"><p class="muted" style="margin-top:0">Koppla appen till din Garmin-coach för att se morgonrapporten, sömn, HRV och träningsbelastning här, och för att coachen ska se dina pass.</p>
+      <button class="btn" style="--c:var(--text)" data-act="tab" data-tab="installningar">Ställ in synk</button></section>`;
+  }
+  const r = coach.report;
+  const days = coach.daily.slice(-28);
+  const g = latestDay();
+  const wk7 = days.slice(-7);
+  const lastSync = syncCfg.lastSync ? new Date(syncCfg.lastSync).toLocaleString('sv-SE', { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : 'aldrig';
+  const pts = k => days.filter(x => x[k] != null).map(x => ({ label: fmtShort(x.date), y: x[k] }));
+  // Löpvolym per vecka (måndag–söndag) från Garmin
+  const weeks = {};
+  for (const a of coach.activities) {
+    if (!(a.type || '').includes('running') || !a.date) continue;
+    const d = parseDs(a.date); const mon = addDays(a.date, -((d.getDay() + 6) % 7));
+    weeks[mon] = (weeks[mon] || 0) + (a.distance_km || 0);
+  }
+  const wkBars = Object.keys(weeks).sort().slice(-8).map(k => ({ label: fmtShort(k), value: Math.round(weeks[k] * 10) / 10 }));
+  const acts = [...coach.activities].sort((a, b) => (b.start || '').localeCompare(a.start || '')).slice(0, 10);
+
+  return `<div class="calhead"><h2>Coach</h2><button class="btn2" style="flex:none" data-act="syncNow">${syncBusy ? 'Synkar…' : 'Synka'}</button></div>
+    ${syncCfg.lastError ? `<div class="banner"><div><b>Synkfel</b><br><span class="muted">${esc(syncCfg.lastError)}</span></div><button data-act="tab" data-tab="installningar">Åtgärda</button></div>` : ''}
+    <section class="card report">${r ? `<div class="muted" style="font-size:13px">Morgonrapport · ${fmtDate(r.date)}</div><div class="md">${md(r.markdown)}</div>` : '<p class="muted" style="margin:0">Ingen morgonrapport än. Den skrivs varje morgon av din Garmin-coach.</p>'}</section>
+    ${g ? `<div class="tiles">
+      <div class="tile"><div class="v" style="color:${readyColor(g.training_readiness)}">${g.training_readiness ?? '–'}</div><div class="k">Träningsberedskap${g.training_readiness_level ? ' · ' + (READY_TXT[g.training_readiness_level] || g.training_readiness_level) : ''}</div></div>
+      <div class="tile"><div class="v">${g.sleep_min != null ? Math.floor(g.sleep_min / 60) + ':' + pad(g.sleep_min % 60) : '–'}<small>h</small></div><div class="k">Sömn${g.sleep_score != null ? ' · poäng ' + g.sleep_score : ''}</div></div>
+      <div class="tile"><div class="v">${g.hrv_last_night ?? '–'}<small>ms</small></div><div class="k">HRV i natt${g.hrv_weekly_avg != null ? ' · snitt ' + g.hrv_weekly_avg : ''}</div></div>
+      <div class="tile"><div class="v">${g.resting_hr ?? '–'}<small>bpm</small></div><div class="k">Vilopuls${avgOf(wk7, 'resting_hr') != null ? ' · 7 d ' + fmtN(avgOf(wk7, 'resting_hr'), 0) : ''}</div></div>
+      <div class="tile"><div class="v">${g.body_battery_wake ?? '–'}</div><div class="k">Body Battery vid uppvaknande</div></div>
+      <div class="tile"><div class="v" style="color:${g.acwr == null ? 'inherit' : g.acwr > 1.5 ? 'var(--red)' : g.acwr > 1.3 ? 'var(--orange)' : g.acwr < 0.8 ? 'var(--blue)' : 'var(--green)'}">${g.acwr != null ? fmtN(g.acwr, 1) : '–'}</div><div class="k">Belastningskvot (akut/kronisk)</div></div>
+    </div>` : ''}
+    <section class="card"><h3>HRV i natt (ms)</h3>${lineChart(pts('hrv_last_night'), { color: 'var(--green)', fmt: v => fmtN(v, 0) })}</section>
+    <section class="card"><h3>Sömn (h)</h3>${lineChart(days.filter(x => x.sleep_min != null).map(x => ({ label: fmtShort(x.date), y: x.sleep_min / 60 })), { color: 'var(--purple)' })}</section>
+    <section class="card"><h3>Vilopuls (bpm)</h3>${lineChart(pts('resting_hr'), { color: 'var(--red)', fmt: v => fmtN(v, 0) })}</section>
+    <section class="card"><h3>Träningsberedskap</h3>${lineChart(pts('training_readiness'), { color: 'var(--blue)', fmt: v => fmtN(v, 0) })}</section>
+    <section class="card"><h3>Löpning per vecka enligt Garmin (km)</h3>${barChart(wkBars, { color: 'var(--orange)' })}</section>
+    <section class="card"><h3>Senaste passen på klockan</h3>${acts.length ? `<ul class="hist">${acts.map(a => `<li class="${(a.type || '').includes('running') ? 'c-run' : 'c-b'}"><span class="dot"></span>
+      <div class="m"><div>${esc(GTYPE(a.type))}${a.distance_km ? ` · ${fmtN(a.distance_km, 2)} km` : ''}${a.duration_min ? ` · ${mmss(a.duration_min * 60)}` : ''}${a.pace_min_per_km && (a.type || '').includes('running') ? ` · ${a.pace_min_per_km} /km` : ''}</div>
+      <div>${[a.avg_hr ? `${Math.round(a.avg_hr)} bpm` : '', a.training_load ? `belastning ${Math.round(a.training_load)}` : '', a.aerobic_te ? `TE ${fmtN(a.aerobic_te, 1)}` : ''].filter(Boolean).join(' · ')}</div></div>
+      <div class="d">${a.date ? fmtDate(a.date) : ''}</div></li>`).join('')}</ul>` : '<p class="empty">Inga pass hämtade.</p>'}</section>
+    <section class="card"><h3>Meddelande till coachen</h3>
+      <textarea id="coachNote" rows="3" placeholder="T.ex. ont i vänster vad, sov dåligt, vill springa längre på helgen…"></textarea>
+      <button class="btn" style="--c:var(--text)" data-act="saveCoachNote">Skicka</button>
+      ${(db.coachNotes || []).slice(-3).reverse().map(n => `<div class="summary"><div class="s2" style="margin:0">${fmtDate(n.date)}: ${esc(n.text)}</div></div>`).join('')}
+      <p class="note">Coachen läser dina pass, RPE, kommentarer, mått och meddelanden vid nästa morgonrapport.</p></section>
+    <p class="note" style="text-align:center">Senast synkat ${lastSync}${coach.updated ? ' · Garmin-data från ' + esc(String(coach.updated).replace('T', ' ').slice(0, 16)) : ''}</p>`;
+}
+
+function syncSettings() {
+  return `<section class="card"><h3>Synk med Garmin-coach</h3>
+    <p class="muted" style="margin-top:0">Ange ditt eget privata datarepo och en GitHub-token som bara har åtkomst till det repot (Contents: Read and write). Token sparas bara på den här enheten.</p>
+    <label class="lbl">Datarepo (ägare/repo)</label><input id="sRepo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="användarnamn/Hybrid84-data" value="${esc(syncCfg.repo)}">
+    <label class="lbl">Token</label><input id="sToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${syncCfg.token ? '•••••••• (sparad)' : 'github_pat_…'}">
+    <div class="row"><button class="btn2" data-act="saveSync">Spara och synka</button>${syncOn() ? '<button class="btn2 danger" data-act="forgetSync">Koppla från</button>' : ''}</div>
+    <p class="note">${syncOn() ? (syncCfg.lastError ? `Senaste synk misslyckades: ${esc(syncCfg.lastError)}` : syncCfg.lastSync ? `Senast synkat ${new Date(syncCfg.lastSync).toLocaleString('sv-SE')}` : 'Inte synkat än.') : 'Ej kopplad. Appen fungerar som vanligt utan synk.'}</p></section>`;
+}
+
+const VIEWS = { idag: viewIdag, kalender: viewKalender, statistik: viewStatistik, coach: viewCoach, installningar: viewInstallningar };
 
 /* ---------- Ark: dag, formulär, mått ---------- */
 function openDay(pid, day) {
@@ -870,6 +1062,30 @@ const ACTS = {
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   },
   import: () => $('#importFile').click(),
+  syncNow: () => syncNow(),
+  saveSync: () => {
+    const repo = $('#sRepo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
+    const tok = $('#sToken').value.trim();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { toast('Ange repo som ägare/repo'); return; }
+    if (!tok && !syncCfg.token) { toast('Ange token'); return; }
+    syncCfg.repo = repo;
+    if (tok) syncCfg.token = tok;
+    syncCfg.lastError = null; saveSync();
+    syncNow();
+  },
+  forgetSync: () => {
+    if (!confirm('Koppla från synken? Token och hämtad coachdata tas bort från enheten. Din träningsdata finns kvar.')) return;
+    syncCfg = { repo: '', token: '', lastSync: null, lastError: null }; saveSync();
+    coach = { daily: [], activities: [], report: null, updated: null }; saveCoach();
+    render(); toast('Frånkopplad');
+  },
+  saveCoachNote: () => {
+    const text = $('#coachNote').value.trim();
+    if (!text) { toast('Skriv något först'); return; }
+    db.coachNotes = db.coachNotes || [];
+    db.coachNotes.push({ date: today(), at: Date.now(), text });
+    save(); render(); toast(syncOn() ? 'Skickas till coachen' : 'Sparat');
+  },
 
   openWorkout: () => renderW(),
   startWorkout: el => startWorkout(el.dataset.type, +el.dataset.day),
@@ -951,11 +1167,16 @@ document.addEventListener('visibilitychange', () => {
     // Nytt datum kan ha passerat medan appen låg i bakgrunden.
     if (!$('.sheet-bg') && !W) render();
     if (W?.phase === 'running') { tick(); wake(true); }
+    maybeSync();
+  } else if (pushTimer && syncOn()) {
+    syncNow({ quiet: true }); // skicka osynkade ändringar innan appen hamnar i bakgrunden
   }
 });
+window.addEventListener('online', maybeSync);
 
 render();
 if (W) renderW();
+maybeSync();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }

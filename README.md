@@ -10,6 +10,17 @@ vidare när ett pass är genomfört, så vilodagar och missade dagar skjuter nä
   på telefonen. Exportera JSON under Inställningar som säkerhetskopia.
 - Ikonerna ritas av `node tools/make-icons.mjs`.
 
+## Coach-synk (valfri)
+
+Under Inställningar → *Synk med Garmin-coach* kan varje användare koppla appen till sitt eget
+**privata** GitHub-repo (t.ex. `användarnamn/Hybrid84-data`) med en fine-grained token som bara
+har *Contents: Read and write* på det repot. Token sparas bara på enheten.
+
+- Appen laddar upp sin data till `app/hybrid84.json`.
+- Appen hämtar `garmin/daily.json`, `garmin/activities.json` och `rapporter/latest.json`,
+  som skrivs av Garmin-coachen på datorn, och visar dem under fliken **Coach**.
+- Ingen användardata ligger i det här (publika) repot.
+
 ## Publicera
 
 GitHub Pages från grenen `main`, mappen `/` (roten). Öppna länken i Safari på iPhone →
