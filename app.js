@@ -564,7 +564,7 @@ async function pullCoach() {
     gh('garmin/activities.json', { raw: true }),
     gh('rapporter/latest.json', { raw: true }),
   ]);
-  if (d) { const j = JSON.parse(d); coach.daily = j.days || []; coach.updated = j.updated || null; }
+  if (d) { const j = JSON.parse(d); coach.daily = j.days || []; coach.updated = j.updated || null; coach.fetchOk = j.ok !== false; coach.fetchMsg = j.message || null; }
   if (a) coach.activities = JSON.parse(a).activities || [];
   if (r) coach.report = JSON.parse(r);
   saveCoach();
@@ -669,6 +669,59 @@ function schedulePush() {
   pushTimer = setTimeout(() => syncNow({ quiet: true }), 4000);
 }
 const maybeSync = () => { if (syncOn() && Date.now() - (syncCfg.lastSync || 0) > SYNC_EVERY_MS) syncNow({ quiet: true }); };
+
+/* Ny Garmin-hämtning i molnet: appen startar datarepots Action (workflow_dispatch) och väntar på
+   resultatet. Görs automatiskt när datan är äldre än GARMIN_STALE_MS, och med knappen i Coach.
+   Kräver Actions: Read and write på token; utan den hämtas datan bara enligt Actionens schema. */
+const GARMIN_STALE_MS = 90 * 60 * 1000;
+const DISPATCH_GAP_MS = 30 * 60 * 1000;
+let garminBusy = false;
+const garminAge = () => (coach.updated ? Date.now() - new Date(coach.updated).getTime() : Infinity);
+const fmtAge = ms => { const m = Math.round(ms / 60000); return m < 60 ? `${m} min` : m < 48 * 60 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} dagar`; };
+async function fetchGarmin({ quiet = true } = {}) {
+  if (!syncOn() || garminBusy || !navigator.onLine) return;
+  garminBusy = true;
+  const before = coach.updated;
+  const rerender = () => { if (!$('.sheet-bg') && !W && ['coach', 'idag'].includes(tab)) render(); };
+  rerender();
+  try {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${syncCfg.repo}/actions/workflows/garmin.yml/dispatches`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${syncCfg.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ref: 'main' }),
+      });
+      if (res.status === 401) throw new Error('token ogiltig eller utgången');
+      if (res.status === 403 || res.status === 404) throw new Error('token saknar behörigheten Actions: Read and write');
+      if (!res.ok) throw new Error(`GitHub svarade ${res.status}`);
+      coach.dispatchError = null;
+    } catch (e) {
+      coach.dispatchError = e.message; saveCoach();
+      if (!quiet) toast('Kunde inte starta hämtningen: ' + e.message);
+      return;
+    }
+    coach.lastDispatch = Date.now(); saveCoach();
+    if (!quiet) toast('Hämtar från Garmin, tar 1–3 minuter');
+    // Actionen tar normalt 1–2 minuter. Titta efter ny data var 20:e sekund i upp till 5 minuter.
+    for (let i = 0; i < 15; i++) {
+      await new Promise(r => setTimeout(r, 20000));
+      try { await pullCoach(); } catch { /* försök igen nästa varv */ }
+      if (coach.updated && coach.updated !== before) {
+        if (!quiet) toast(coach.fetchOk ? 'Garmin-data uppdaterad' : 'Garmin-hämtningen misslyckades');
+        return;
+      }
+    }
+    if (!quiet) toast('Ingen ny Garmin-data än. Försök igen om en stund.');
+  } finally {
+    garminBusy = false;
+    rerender();
+  }
+}
+/* Automatiskt: när appen öppnas och Garmin-datan är gammal. Ett behörighetsfel stoppar försöken
+   tills token har sparats om (saveSync nollställer det). */
+const maybeFetchGarmin = () => {
+  if (syncOn() && !coach.dispatchError && garminAge() > GARMIN_STALE_MS && Date.now() - (coach.lastDispatch || 0) > DISPATCH_GAP_MS) fetchGarmin();
+};
 
 /* Enkel och säker markdown: rubriker, listor, fetstil, kursiv. All text escapas först. */
 function md(src) {
@@ -825,8 +878,13 @@ function viewCoach() {
   const wkBars = Object.keys(weeks).sort().slice(-8).map(k => ({ label: fmtShort(k), value: Math.round(weeks[k] * 10) / 10 }));
   const acts = [...coach.activities].sort((a, b) => (b.start || '').localeCompare(a.start || '')).slice(0, 10);
 
+  const age = garminAge();
   return `<div class="calhead"><h2>Coach</h2><button class="btn2" style="flex:none" data-act="syncNow">${syncBusy ? 'Synkar…' : 'Synka'}</button></div>
     ${syncCfg.lastError ? `<div class="banner"><div><b>Synkfel</b><br><span class="muted">${esc(syncCfg.lastError)}</span></div><button data-act="tab" data-tab="installningar">Åtgärda</button></div>` : ''}
+    ${coach.updated && coach.fetchOk === false ? `<div class="banner"><div><b>Garmin-hämtningen misslyckades</b><br><span class="muted">${esc(coach.fetchMsg || 'Se data/status.json i datarepot.')}</span></div></div>` : ''}
+    <section class="card"><div class="cm-top"><h3 style="margin:0">Garmin</h3><span class="muted" style="font-size:13px">${garminBusy ? 'Hämtar…' : coach.updated ? `hämtat för ${fmtAge(age)} sedan` : 'inte hämtat'}</span></div>
+      <button class="btn" style="--c:var(--text)" data-act="fetchGarmin" ${garminBusy ? 'disabled' : ''}>${garminBusy ? 'HÄMTAR FRÅN GARMIN…' : 'Hämta från Garmin nu'}</button>
+      <p class="note">${coach.dispatchError ? `<span style="color:var(--orange)">Appen kan inte starta hämtningen: ${esc(coach.dispatchError)}.</span> Datan hämtas ändå varannan timme 06–22.` : 'Hämtas själv varannan timme 06–22, och när du öppnar appen och datan är äldre än 1,5 h.'}</p></section>
     ${(() => { const p = active(); if (!p || dayOf(p) < 1) return ''; const x = plan(p)[dayOf(p) - 1]; return coachCard(p, x.entry?.status === 'done' ? x.entry.type : x.planned, x.entry); })()}
     ${r ? `<section class="card report"><div class="muted" style="font-size:13px">Rapport · ${fmtDate(r.date)}</div><div class="md">${md(r.markdown)}</div></section>` : ''}
     ${g ? `<div class="tiles">
@@ -856,7 +914,8 @@ function viewCoach() {
 
 function syncSettings() {
   return `<section class="card"><h3>Synk med Garmin-coach</h3>
-    <p class="muted" style="margin-top:0">Ange ditt eget privata datarepo och en GitHub-token som bara har åtkomst till det repot (Contents: Read and write, och Issues: Read and write för förslag från ChatGPT). Token sparas bara på den här enheten.</p>
+    <p class="muted" style="margin-top:0">Ange ditt eget privata datarepo och en GitHub-token som bara har åtkomst till det repot (Contents: Read and write, Issues: Read and write för förslag från ChatGPT, och Actions: Read and write för att hämta från Garmin direkt). Token sparas bara på den här enheten.</p>
+    ${syncOn() && coach.dispatchError ? `<p class="note" style="color:var(--orange)">Appen kan inte starta Garmin-hämtningen: ${esc(coach.dispatchError)}.</p>` : ''}
     ${syncOn() && coach.gptError ? `<p class="note" style="color:var(--orange)">Förslag från ChatGPT kan inte hämtas: ${esc(coach.gptError)}. Ge token behörigheten Issues: Read and write.</p>` : ''}
     <label class="lbl">Datarepo (ägare/repo)</label><input id="sRepo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="användarnamn/Hybrid84-data" value="${esc(syncCfg.repo)}">
     <label class="lbl">Token</label><input id="sToken" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${syncCfg.token ? '•••••••• (sparad)' : 'github_pat_…'}">
@@ -1233,6 +1292,7 @@ const ACTS = {
   },
   import: () => $('#importFile').click(),
   syncNow: () => syncNow(),
+  fetchGarmin: () => fetchGarmin({ quiet: false }),
   gptDone: async el => {
     try { await closeGpt(+el.dataset.n); render(); toast('Markerat som klart'); }
     catch (e) { toast('Kunde inte markera: ' + e.message); }
@@ -1245,6 +1305,7 @@ const ACTS = {
     syncCfg.repo = repo;
     if (tok) syncCfg.token = tok;
     syncCfg.lastError = null; saveSync();
+    coach.dispatchError = null; saveCoach(); // ny token: försök starta Garmin-hämtningen igen
     syncNow();
   },
   forgetSync: () => {
@@ -1341,17 +1402,23 @@ document.addEventListener('visibilitychange', () => {
     // Nytt datum kan ha passerat medan appen låg i bakgrunden.
     if (!$('.sheet-bg') && !W) render();
     if (W?.phase === 'running') { tick(); wake(true); }
-    maybeSync();
+    syncThenGarmin();
     refreshSuggestions(); // nya coachförslag varje gång appen återaktiveras, oavsett 10-minutersgränsen
   } else if (pushTimer && syncOn()) {
     syncNow({ quiet: true }); // skicka osynkade ändringar innan appen hamnar i bakgrunden
   }
 });
-window.addEventListener('online', maybeSync);
+window.addEventListener('online', () => syncThenGarmin());
+
+/* Först vanlig synk (som kan ha hämtat ny data från schemat), sedan en ny Garmin-hämtning om datan fortfarande är gammal. */
+async function syncThenGarmin() {
+  if (syncOn() && Date.now() - (syncCfg.lastSync || 0) > SYNC_EVERY_MS) await syncNow({ quiet: true });
+  maybeFetchGarmin();
+}
 
 render();
 if (W) renderW();
-maybeSync();
+syncThenGarmin();
 refreshSuggestions();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

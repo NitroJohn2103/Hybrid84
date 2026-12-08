@@ -1,5 +1,5 @@
 // Nätet först så att uppdateringar syns direkt; cachen tar över utan nät.
-const CACHE = 'h84-v9';
+const CACHE = 'h84-v10';
 const FILES = ['./', 'index.html', 'app.js', 'styles.css', 'manifest.webmanifest',
   'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
