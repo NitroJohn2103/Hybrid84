@@ -106,8 +106,14 @@ function plan(p, len = horizon(p)) {
   let ptr = 0;
   const out = [];
   for (let d = 1; d <= len; d++) {
-    ptr += p.shifts?.[d] || 0; // "Byt pass": cykeln hoppar fram från den dagen
     const e = p.days[d] || null;
+    if (isStreak(p)) {
+      // Löpning varje dag: ingen cykel, varje dag är en löprunda. Kettlebell läggs till som extrapass.
+      const state = e ? e.status : d >= t ? 'planned' : 'missed';
+      out.push({ day: d, date: dateOf(p, d), planned: 'run', pos: 1, entry: e, extras: p.extras?.[d] || [], state, isToday: d === t, isFuture: d > t, coach: false });
+      continue;
+    }
+    ptr += p.shifts?.[d] || 0; // "Byt pass": cykeln hoppar fram från den dagen
     // Coachlåst dag: cykeln hoppar fram till coachens pass (absolut, så det håller även om dagarna
     // innan blir vila). Gäller inte en dag där ett annat pass redan är genomfört.
     const pin = p.pins?.[d]?.type;
@@ -124,6 +130,51 @@ function plan(p, len = horizon(p)) {
     out.push({ day: d, date: dateOf(p, d), planned, pos, entry: e, extras, state, isToday: d === t, isFuture: d > t, coach: pinned });
   }
   return out;
+}
+/* ---------- Upplägg ----------
+   hybrid: Pass A → Löpning → Pass B → Löpning (standard).
+   streak: löpning varje dag, streaken räknas; kettlebellpass som extrapass när man vill. */
+const PROGRAMS = { hybrid: 'Hybrid (A, löp, B, löp)', streak: 'Löpning varje dag' };
+const isStreak = p => p?.program === 'streak';
+const ranOn = (p, d) => (p.days[d]?.status === 'done' && p.days[d].type === 'run') || (p.extras?.[d] || []).some(x => x.status === 'done' && x.type === 'run');
+function streakInfo(p) {
+  const t = dayOf(p);
+  let cur = 0;
+  for (let d = ranOn(p, t) ? t : t - 1; d >= 1 && ranOn(p, d); d--) cur++;
+  let best = 0, run = 0;
+  for (let d = 1; d <= t; d++) { run = ranOn(p, d) ? run + 1 : 0; best = Math.max(best, run); }
+  return { cur, best, today: ranOn(p, t) };
+}
+/* Runstreaks data: { "ÅÅÅÅ-MM-DD": { km, loggedAt } } under nyckeln runstreak.entries.v1.
+   Läses direkt om appen ligger på samma adress och i samma webbläsare, annars från exportfilen. */
+const RUNSTREAK_KEY = 'runstreak.entries.v1';
+function runstreakLocal() {
+  try {
+    const r = JSON.parse(localStorage.getItem(RUNSTREAK_KEY));
+    return r && typeof r === 'object' && Object.keys(r).some(k => /^\d{4}-\d{2}-\d{2}$/.test(k)) ? r : null;
+  } catch { return null; }
+}
+/* Flyttar periodens start bakåt utan att registrerade pass byter datum. */
+function moveStart(p, newStart) {
+  const delta = diffDays(newStart, p.startDate);
+  if (delta <= 0) return;
+  const shift = o => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [String(+k + delta), v]));
+  p.days = shift(p.days); p.extras = shift(p.extras); p.shifts = shift(p.shifts); p.pins = shift(p.pins);
+  p.startDate = newStart;
+}
+/* Lägger in Runstreaks löprundor som genomförda lugna löppass. Dagar som redan har något rörs inte. */
+function importRunstreak(p, entries) {
+  const dates = Object.keys(entries).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && num(entries[k]?.km) > 0).sort();
+  if (!dates.length) return 0;
+  if (dates[0] < p.startDate) moveStart(p, dates[0]);
+  let n = 0;
+  for (const date of dates) {
+    const day = diffDays(p.startDate, date) + 1;
+    if (p.days[day]) continue;
+    p.days[day] = { status: 'done', type: 'run', kind: 'easy', km: num(entries[date].km), timeSec: null, hr: null, rpe: null, comment: '', date, source: 'runstreak', savedAt: Date.now() };
+    n++;
+  }
+  return n;
 }
 /* Gör så att dagen får passet `type`: cykeln hoppar fram till närmaste sådant pass. */
 function shiftTo(p, day, type) {
@@ -257,14 +308,26 @@ const BRAND = `<header class="brand"><h1>HYBRID <b>84</b></h1><p>Ett pass i tage
 function viewIdag() {
   const p = active();
   if (!p) {
+    const rs = runstreakLocal();
+    const rsDates = rs ? Object.keys(rs).filter(k => num(rs[k]?.km) > 0).sort() : [];
+    const prog = rsDates.length ? 'streak' : 'hybrid';
     return BRAND + `<section class="card welcome">
       <div class="big84">84</div>
-      <p class="muted">Kettlebell 16 kg, 20 minuter. Lugn löpning däremellan.</p>
-      <div class="cycle"><span class="pill c-a">PASS A</span><span class="pill c-run">LÖP</span><span class="pill c-b">PASS B</span><span class="pill c-run">LÖP</span></div>
+      <label class="lbl">Upplägg</label>
+      <div class="chips" data-req="1" id="program">${Object.entries(PROGRAMS).map(([k, v]) => `<button type="button" data-val="${k}" class="${k === prog ? 'on' : ''}">${v}</button>`).join('')}</div>
+      <div data-prog="hybrid" ${prog === 'hybrid' ? '' : 'hidden'}>
+        <p class="muted">Kettlebell 16 kg, 20 minuter. Löpning däremellan.</p>
+        <div class="cycle"><span class="pill c-a">PASS A</span><span class="pill c-run">LÖP</span><span class="pill c-b">PASS B</span><span class="pill c-run">LÖP</span></div>
+        <label class="lbl">Första passet</label>
+        <div class="chips types" data-req="1" id="firstType">${['A', 'run', 'B'].map(k => `<button type="button" data-val="${k}" class="${k === 'A' ? 'on' : ''}">${TYPES[k].label}</button>`).join('')}</div>
+      </div>
+      <div data-prog="streak" ${prog === 'streak' ? '' : 'hidden'}>
+        <p class="muted">En löprunda varje dag. Kettlebellpass lägger du till när du vill.</p>
+        ${rsDates.length ? `<label class="switch" style="text-align:left"><span>Ta med ${rsDates.length} löprundor från Runstreak (från ${fmtDate(rsDates[0])})</span><input type="checkbox" id="useRunstreak" checked></label>` : ''}
+      </div>
       <label class="lbl">Startdatum</label>
       <input type="date" id="startDate" value="${today()}">
-      <label class="lbl">Första passet</label>
-      <div class="chips types" data-req="1" id="firstType">${['A', 'run', 'B'].map(k => `<button type="button" data-val="${k}" class="${k === 'A' ? 'on' : ''}">${TYPES[k].label}</button>`).join('')}</div>
+      <p class="note" data-prog="streak" ${prog === 'streak' && rsDates.length ? '' : 'hidden'}>Med Runstreak startar perioden på din första löprunda.</p>
       <button class="btn big" data-act="startPeriod">STARTA</button>
     </section>`;
   }
@@ -281,14 +344,21 @@ function viewIdag() {
   const due = dueCheckin(p);
   const inProgress = W && W.periodId === p.id && W.day === d;
 
+  const streak = isStreak(p);
+  const S = streak ? streakInfo(p) : null;
   let body;
   if (inProgress) {
     body = `<button class="btn big" data-act="openWorkout">FORTSÄTT PASSET</button>`;
+  } else if (streak && !e) {
+    body = `<button class="btn big" data-act="logForm" data-day="${d}" data-type="run">REGISTRERA LÖPRUNDA</button>
+      ${extrasHtml(p, d, cur.extras)}
+      <div class="row" style="justify-content:space-between"><button class="link" data-act="addExtra" data-pid="${p.id}" data-day="${d}">+ Kettlebellpass</button>
+      <button class="link" data-act="setStatus" data-day="${d}" data-status="rest">Vilodag idag</button></div>`;
   } else if (e?.status === 'done') {
     body = `<div class="type" style="color:var(--green)">✓ Genomfört</div>${summaryBox(e)}${extrasHtml(p, d, cur.extras)}
       <div class="row"><button class="btn2" data-act="openDay" data-day="${d}">Ändra</button><button class="btn2" data-act="addExtra" data-pid="${p.id}" data-day="${d}">+ Lägg till pass</button></div>`;
   } else if (e) {
-    body = summaryBox(e) + `<p class="note">Nästa pass i cykeln väntar: ${TYPES[cur.planned].label}.</p>
+    body = summaryBox(e) + `<p class="note">${streak ? 'Streaken börjar om nästa gång du springer.' : `Nästa pass i cykeln väntar: ${TYPES[cur.planned].label}.`}</p>
       <div class="row"><button class="btn2" data-act="openDay" data-day="${d}">Ändra</button></div>`;
   } else if (type === 'run') {
     body = `<button class="btn big" data-act="logForm" data-day="${d}" data-type="run">REGISTRERA LÖPRUNDA</button>
@@ -306,11 +376,15 @@ function viewIdag() {
 
   return BRAND + `
     <section class="card">
-      <div class="hero">
+      ${streak ? `<div class="hero">
+        <div class="day" style="${S.today ? 'color:var(--orange)' : ''}">${S.cur}<small>${S.cur === 1 ? 'dag i rad' : 'dagar i rad'}</small></div>
+        <div class="week"><b>${S.today ? '✓ Idag' : 'Spring idag'}</b>${fmtDate(cur.date)}</div>
+      </div>
+      <p class="note" style="margin-top:8px">${S.today ? 'Streaken lever.' : S.cur ? `Spring idag så blir det ${S.cur + 1} dagar i rad.` : 'Spring idag för att starta en ny streak.'}${S.best > S.cur ? ` Längsta: ${S.best} dagar.` : ''}</p>` : `<div class="hero">
         <div class="day">${d}<small>dag</small></div>
         <div class="week"><b>Vecka ${weekOf(d)}</b>${fmtDate(cur.date)}</div>
       </div>
-      <div class="bar"><i style="width:${adherence(p)}%"></i></div>
+      <div class="bar"><i style="width:${adherence(p)}%"></i></div>`}
     </section>
     ${coachCard(p, type, e)}
     ${due ? `<div class="banner"><div><b>Avstämning vecka ${due}</b><br><span class="muted">Väg dig och mät midjan.</span></div><button data-act="checkin" data-w="${due}">Gör nu</button></div>` : ''}
@@ -320,13 +394,18 @@ function viewIdag() {
       ${e?.status === 'rest' ? '<p class="sub">Återhämtning räknas också.</p>' : runHint}
       ${body}
     </section>
-    <div class="tiles">
+    ${streak ? `<div class="tiles">
+      <div class="tile"><div class="v">${S.best}</div><div class="k">Längsta streak</div></div>
+      <div class="tile"><div class="v">${T.runs}</div><div class="k">Löprundor</div></div>
+      <div class="tile"><div class="v">${fmtN(T.km, 1)}<small>km</small></div><div class="k">Total löpdistans</div></div>
+      <div class="tile"><div class="v">${T.strength}</div><div class="k">Kettlebellpass</div></div>
+    </div>` : `<div class="tiles">
       <div class="tile"><div class="v">${T.strength}</div><div class="k">Styrkepass</div></div>
       <div class="tile"><div class="v">${T.runs}</div><div class="k">Löppass</div></div>
       <div class="tile"><div class="v">${fmtN(T.km, 1)}<small>km</small></div><div class="k">Total löpdistans</div></div>
       <div class="tile"><div class="v">${adherence(p)}<small>%</small></div><div class="k">Följsamhet</div></div>
-    </div>
-    ${next ? `<p class="note" style="text-align:center">Imorgon: ${next.entry?.status === 'rest' ? 'Vila' : TYPES[next.planned].label}${next.coach && !next.entry ? ' (coachens förslag)' : ''}</p>` : ''}`;
+    </div>`}
+    ${next && !streak ? `<p class="note" style="text-align:center">Imorgon: ${next.entry?.status === 'rest' ? 'Vila' : TYPES[next.planned].label}${next.coach && !next.entry ? ' (coachens förslag)' : ''}</p>` : ''}`;
 }
 
 /* ---------- Vy: Kalender ---------- */
@@ -493,6 +572,9 @@ function viewInstallningar() {
       <div class="row"><button class="btn2" data-act="testSignal">Testa signal</button></div>
       <p class="note">På iPhone hörs inget ljud när ringljudet är avstängt med sidoreglaget.</p></section>
     <section class="card"><h3>Period</h3>
+      ${p ? `<label class="lbl">Upplägg</label>
+        <div class="chips" data-req="1" id="pProgram">${Object.entries(PROGRAMS).map(([k, v]) => `<button type="button" data-val="${k}" class="${(p.program || 'hybrid') === k ? 'on' : ''}">${v}</button>`).join('')}</div>
+        <div class="row"><button class="btn2" data-act="saveProgram">Spara upplägg</button><button class="btn2" data-act="importRunstreak">Hämta från Runstreak</button></div>` : ''}
       ${p ? `<label class="lbl">Startdatum för ${esc(p.name)}</label>
         <div class="row" style="margin-top:0"><input type="date" id="pStart" value="${p.startDate}"><button class="btn2" style="flex:none" data-act="saveStart">Spara</button></div>
         <p class="note">Registrerade pass följer dagnumret om du flyttar starten.</p>` : ''}
@@ -1189,10 +1271,29 @@ const ACTS = {
   tab: el => { tab = el.dataset.tab; if (tab !== 'kalender') calPid = null; render(); window.scrollTo(0, 0); },
   startPeriod: () => {
     const sd = $('#startDate')?.value || today();
-    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, startDate: sd, createdAt: Date.now(), days: {}, checkins: {}, shifts: {} };
-    shiftTo(p, 1, readChips(document, '#firstType') || 'A');
+    const program = readChips(document, '#program') || 'hybrid';
+    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, program, startDate: sd, createdAt: Date.now(), days: {}, checkins: {}, shifts: {} };
+    if (program === 'hybrid') shiftTo(p, 1, readChips(document, '#firstType') || 'A');
+    const rs = program === 'streak' && $('#useRunstreak')?.checked ? runstreakLocal() : null;
+    const n = rs ? importRunstreak(p, rs) : 0;
     db.periods.push(p); db.activePeriodId = p.id; save(); render();
+    if (n) toast(`${n} löprundor hämtade från Runstreak`);
     navigator.storage?.persist?.();
+  },
+  saveProgram: () => {
+    const p = active(), v = readChips(document, '#pProgram') || 'hybrid';
+    if ((p.program || 'hybrid') === v) { toast('Oförändrat'); return; }
+    p.program = v; save(); render(); toast(`Upplägg: ${PROGRAMS[v]}`);
+  },
+  importRunstreak: () => {
+    const rs = runstreakLocal();
+    if (rs) {
+      const p = active(), n = importRunstreak(p, rs); save(); render();
+      toast(n ? `${n} löprundor hämtade från Runstreak` : 'Inga nya löprundor att hämta');
+      return;
+    }
+    // Runstreak ligger i en egen låda (t.ex. på hemskärmen): ta exportfilen i stället.
+    if (confirm('Hittar ingen Runstreak-data här. Öppna Runstreak, tryck Exportera och välj sedan filen. Välja fil nu?')) $('#importFile').click();
   },
   switchType: el => {
     const p = active(), day = +el.dataset.day;
@@ -1221,8 +1322,8 @@ const ACTS = {
   logChosen: el => logForm(el.dataset.pid, +el.dataset.day, readChips(el.closest('.sheet'), '.types')),
   addExtra: el => {
     const p = getP(el.dataset.pid), day = +el.dataset.day;
-    const next = plan(p, Math.max(horizon(p), day + 1))[day].planned; // nästa väntande pass i cykeln
-    sheet(`<h2>Lägg till pass</h2><p class="muted" style="margin:0">Dag ${day} · ${fmtDate(dateOf(p, day))}. Räknas som ett pass i cykeln.</p>
+    const next = isStreak(p) ? 'A' : plan(p, Math.max(horizon(p), day + 1))[day].planned; // nästa väntande pass i cykeln
+    sheet(`<h2>Lägg till pass</h2><p class="muted" style="margin:0">Dag ${day} · ${fmtDate(dateOf(p, day))}.${isStreak(p) ? '' : ' Räknas som ett pass i cykeln.'}</p>
       <label class="lbl">Pass</label>${typeChips(next)}
       <button class="btn big" data-act="extraGo" data-pid="${p.id}" data-day="${day}" data-mode="timer">STARTA MED TIMER</button>
       <button class="btn2" style="width:100%;margin-top:10px" data-act="extraGo" data-pid="${p.id}" data-day="${day}" data-mode="log">Registrera i efterhand</button>`);
@@ -1367,6 +1468,10 @@ document.addEventListener('click', e => {
     const g = chip.parentElement, was = chip.classList.contains('on');
     $$('button', g).forEach(b => b.classList.remove('on'));
     if (!was || g.dataset.req) chip.classList.add('on');
+    if (g.id === 'program') { // startvyn: visa fälten för valt upplägg
+      const v = chip.dataset.val;
+      $$('[data-prog]').forEach(x => { x.hidden = x.dataset.prog !== v || (x.classList.contains('note') && !runstreakLocal()); });
+    }
     return;
   }
   const st = e.target.closest('[data-step]');
@@ -1390,6 +1495,15 @@ document.addEventListener('change', e => {
     t.files[0].text().then(txt => {
       let r;
       try { r = JSON.parse(txt); } catch { toast('Filen är inte giltig JSON'); return; }
+      // Export från Runstreak: lägg in löprundorna i aktiv period i stället för att ersätta allt.
+      const rsEntries = r?.app === 'runstreak' ? r.entries : r && !r.version && Object.keys(r).some(k => /^\d{4}-\d{2}-\d{2}$/.test(k)) ? r : null;
+      if (rsEntries) {
+        const p = active();
+        if (!p) { toast('Starta en period först'); return; }
+        const n = importRunstreak(p, rsEntries); save(); render();
+        toast(n ? `${n} löprundor hämtade från Runstreak` : 'Inga nya löprundor i filen');
+        return;
+      }
       if (!r || !r.version || !Array.isArray(r.periods)) { toast('Filen är inte en HYBRID 84-export'); return; }
       if (!confirm('Ersätta all data på enheten med filens innehåll?')) return;
       db = normalize(r); save(); render(); toast('Data importerad');
