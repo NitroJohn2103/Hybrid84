@@ -7,28 +7,39 @@ const WKEY = 'hybrid84-workout';
 const WORK_SEC = 20 * 60;
 const REST_SEC = 60;
 const CHECKIN_EVERY = 4; // avstämning var fjärde vecka
-const CYCLE = ['A', 'run', 'B', 'run'];
+/* Push/Pull/Legs: A → Löp → B → Löp → C → Löp. Perioder som pågick före bytet följer den gamla
+   cykeln (A → Löp → B → Löp) fram till dagen de uppdaterades (period.cycleV2From). */
+const CYCLE = ['A', 'run', 'B', 'run', 'C', 'run'];
+const CYCLE_V1 = ['A', 'run', 'B', 'run'];
+const LEGACY_DAY = 100000; // period som helt följer den gamla cykeln
+const STRENGTH = ['A', 'B', 'C'];
 const TYPES = {
-  A: { label: 'Pass A', sub: 'Överkropp och mage', short: 'A' },
-  B: { label: 'Pass B', sub: 'Ben, bål och puls', short: 'B' },
+  A: { label: 'Pass A', sub: 'Bröst, axlar och triceps', short: 'A' },
+  B: { label: 'Pass B', sub: 'Rygg, biceps och mage', short: 'B' },
+  C: { label: 'Pass C', sub: 'Ben och säte', short: 'C' },
   run: { label: 'Löpning', sub: 'Lugnt, intervaller eller tempo', short: 'Löp' },
 };
 const RUN_KINDS = { easy: 'Lugnt', interval: 'Intervaller', tempo: 'Tempo' };
+/* kg: startvikt, null = kroppsvikt */
 const DEFAULT_TEMPLATES = {
   A: [
-    { name: 'Enarmsrodd', reps: '10 per arm' },
-    { name: 'Floor press', reps: '10 per arm' },
-    { name: 'Jorden runt med uppercut', reps: '8 per sida' },
-    { name: 'Bicepscurl', reps: '12' },
-    { name: 'Side crunch', reps: '12 per sida' },
+    { name: 'Floor press', reps: '8–12 per arm', kg: 20 },
+    { name: 'Axelpress', reps: '6–10 per arm', kg: 16 },
+    { name: 'Armhävningar', reps: '8–15', kg: null },
+    { name: 'Liggande tricepsextension', reps: '8–12', kg: 16 },
   ],
   B: [
-    { name: 'Goblet squat', reps: '12–15' },
-    { name: 'Kettlebell swings', reps: '10–15' },
-    { name: 'Rumänska marklyft', reps: '12' },
-    { name: 'Tridents', reps: '10' },
-    { name: 'Leg pass over', reps: '16 totalt' },
-    { name: 'Kneeling halos', reps: '6 per håll' },
+    { name: 'Enarmsrodd', reps: '10–15 per arm', kg: 20 },
+    { name: 'Pullover', reps: '10–12', kg: 16 },
+    { name: 'Bicepscurl', reps: '10–15', kg: 16 },
+    { name: 'Side crunch', reps: '12 per sida', kg: 20 },
+  ],
+  C: [
+    { name: 'Goblet squat', reps: '12–15', kg: 20 },
+    { name: 'Bakåtutfall', reps: '8 per ben', kg: 16 },
+    { name: 'Rumänska marklyft', reps: '12–15', kg: 20 },
+    { name: 'Kettlebell swings', reps: '15', kg: 20 },
+    { name: 'Enbens tåhävningar', reps: '12–15 per ben', kg: 16 },
   ],
 };
 
@@ -60,7 +71,7 @@ const fmtShort = s => { const d = parseDs(s); return `${d.getDate()}/${d.getMont
 /* ---------- Data ---------- */
 function defaults() {
   return {
-    version: 1,
+    version: 2,
     templates: clone(DEFAULT_TEMPLATES),
     periods: [],
     activePeriodId: null,
@@ -70,11 +81,19 @@ function defaults() {
 }
 function normalize(r) {
   const d = defaults();
+  // Version 1 → 2 (Push/Pull/Legs): nya mallar, gamla sparas i templatesV1. Den aktiva perioden
+  // byter cykel från dagens datum; dagräkning och all historik behålls som den är.
+  const v1 = (r.version || 1) < 2;
   return {
     ...d, ...r,
-    templates: { ...d.templates, ...(r.templates || {}) },
+    version: 2,
+    templates: v1 ? clone(DEFAULT_TEMPLATES) : { ...d.templates, ...(r.templates || {}) },
+    templatesV1: v1 ? (r.templates || null) : (r.templatesV1 || null),
     settings: { ...d.settings, ...(r.settings || {}) },
-    periods: (r.periods || []).map(p => ({ days: {}, checkins: {}, shifts: {}, extras: {}, pins: {}, ...p })),
+    periods: (r.periods || []).map(p => ({
+      days: {}, checkins: {}, shifts: {}, extras: {}, pins: {}, ...p,
+      cycleV2From: p.cycleV2From ?? (!v1 ? 1 : p.id === r.activePeriodId ? Math.max(1, diffDays(p.startDate, today()) + 1) : LEGACY_DAY),
+    })),
     coachSeen: r.coachSeen || [],
     measurements: r.measurements || [],
     coachNotes: r.coachNotes || [],
@@ -103,6 +122,7 @@ function horizon(p) {
 }
 function plan(p, len = horizon(p)) {
   const t = dayOf(p);
+  const from = p.cycleV2From ?? 1;
   let ptr = 0;
   const out = [];
   for (let d = 1; d <= len; d++) {
@@ -110,31 +130,42 @@ function plan(p, len = horizon(p)) {
     if (isStreak(p)) {
       // Löpning varje dag: ingen cykel, varje dag är en löprunda. Kettlebell läggs till som extrapass.
       const state = e ? e.status : d >= t ? 'planned' : 'missed';
-      out.push({ day: d, date: dateOf(p, d), planned: 'run', pos: 1, entry: e, extras: p.extras?.[d] || [], state, isToday: d === t, isFuture: d > t, coach: false });
+      out.push({ day: d, date: dateOf(p, d), planned: 'run', pos: 1, entry: e, extras: p.extras?.[d] || [], state, isToday: d === t, isFuture: d > t, coach: false, cyc: CYCLE });
       continue;
     }
+    // Byte till nya cykeln: samma läge fortsätter (A→A, löp efter A→löp, B→B, löp efter B→löp, sedan C).
+    if (d === from && d > 1) ptr %= 4;
+    const cyc = d >= from ? CYCLE : CYCLE_V1;
     ptr += p.shifts?.[d] || 0; // "Byt pass": cykeln hoppar fram från den dagen
     // Coachlåst dag: cykeln hoppar fram till coachens pass (absolut, så det håller även om dagarna
     // innan blir vila). Gäller inte en dag där ett annat pass redan är genomfört.
     const pin = p.pins?.[d]?.type;
-    const pinned = !!pin && !(e?.status === 'done' && e.type !== pin);
-    if (pinned) { let k = 0; while (CYCLE[(ptr + k) % 4] !== pin && k < 4) k++; ptr += k; }
-    const pos = ptr % 4;
-    const planned = CYCLE[pos];
+    let pinned = !!pin && cyc.includes(pin) && !(e?.status === 'done' && e.type !== pin);
+    if (pinned) { let k = 0; while (cyc[(ptr + k) % cyc.length] !== pin) k++; ptr += k; }
+    const pos = ptr % cyc.length;
+    const planned = cyc[pos];
     let state;
-    if (e) { state = e.status; if (e.status === 'done') ptr++; }
+    if (e) {
+      state = e.status;
+      if (e.status === 'done') {
+        // Annat pass än planerat: ett styrkepass för cykeln vidare efter just det passet (inga dubbla
+        // pass), löpning i stället för ett styrkepass låter styrkepasset vänta kvar till nästa dag.
+        if (e.type !== planned && STRENGTH.includes(e.type) && cyc.includes(e.type)) { while (cyc[ptr % cyc.length] !== e.type) ptr++; ptr++; }
+        else if (!(e.type === 'run' && planned !== 'run')) ptr++;
+      }
+    }
     else if (d >= t) { state = 'planned'; ptr++; }
     else state = 'missed';
     const extras = p.extras?.[d] || [];
     ptr += extras.length; // extra pass samma dag räknas som genomförda pass i cykeln
-    out.push({ day: d, date: dateOf(p, d), planned, pos, entry: e, extras, state, isToday: d === t, isFuture: d > t, coach: pinned });
+    out.push({ day: d, date: dateOf(p, d), planned, pos, entry: e, extras, state, isToday: d === t, isFuture: d > t, coach: pinned, cyc });
   }
   return out;
 }
 /* ---------- Upplägg ----------
-   hybrid: Pass A → Löpning → Pass B → Löpning (standard).
+   hybrid: Pass A → Löpning → Pass B → Löpning → Pass C → Löpning (standard).
    streak: löpning varje dag, streaken räknas; kettlebellpass som extrapass när man vill. */
-const PROGRAMS = { hybrid: 'Hybrid (A, löp, B, löp)', streak: 'Löpning varje dag' };
+const PROGRAMS = { hybrid: 'Hybrid (A, löp, B, löp, C, löp)', streak: 'Löpning varje dag' };
 const isStreak = p => p?.program === 'streak';
 const ranOn = (p, d) => (p.days[d]?.status === 'done' && p.days[d].type === 'run') || (p.extras?.[d] || []).some(x => x.status === 'done' && x.type === 'run');
 function streakInfo(p) {
@@ -159,7 +190,7 @@ function moveStart(p, newStart) {
   const delta = diffDays(newStart, p.startDate);
   if (delta <= 0) return;
   const shift = o => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [String(+k + delta), v]));
-  p.days = shift(p.days); p.extras = shift(p.extras); p.shifts = shift(p.shifts); p.pins = shift(p.pins);
+  p.days = shift(p.days); p.extras = shift(p.extras); p.shifts = shift(p.shifts); p.pins = shift(p.pins); if (p.cycleV2From > 1 && p.cycleV2From < LEGACY_DAY) p.cycleV2From += delta;
   p.startDate = newStart;
 }
 /* Lägger in Runstreaks löprundor som genomförda lugna löppass. Dagar som redan har något rörs inte. */
@@ -178,13 +209,38 @@ function importRunstreak(p, entries) {
 }
 /* Gör så att dagen får passet `type`: cykeln hoppar fram till närmaste sådant pass. */
 function shiftTo(p, day, type) {
-  const { planned, pos } = plan(p, Math.max(horizon(p), day))[day - 1];
-  if (planned === type) return;
+  const { planned, pos, cyc } = plan(p, Math.max(horizon(p), day))[day - 1];
+  if (planned === type || !cyc.includes(type)) return;
   let k = 1;
-  while (CYCLE[(pos + k) % 4] !== type) k++;
+  while (cyc[(pos + k) % cyc.length] !== type) k++;
   p.shifts = p.shifts || {};
-  p.shifts[day] = ((p.shifts[day] || 0) + k) % 4;
+  p.shifts[day] = ((p.shifts[day] || 0) + k) % cyc.length;
 }
+/* ---------- Övningar ----------
+   Mallens övning: { name, reps (målintervall), kg (startvikt, null = kroppsvikt) }.
+   I ett sparat pass (tpl: 2) är kg den vikt som faktiskt användes och done reps per runda.
+   Äldre pass saknar kg och behåller sina ursprungliga övningar. */
+const kgTxt = kg => (kg == null ? 'Kroppsvikt' : `${fmtN(kg)} kg`);
+const repNums = s => (String(s || '').match(/\d+/g) || []).map(Number);
+/* Alla loggade övningar i nya strukturen, äldst först: { date, type, name, kg, done } */
+function exHistory() {
+  return db.periods.flatMap(q => doneEntries(q).filter(e => e.tpl === 2 && e.exercises)
+    .flatMap(e => e.exercises.map(x => ({ date: e.date || dateOf(q, e.day), type: e.type, name: x.name, kg: x.kg ?? null, done: x.done ?? null }))))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+const sameEx = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const lastEx = name => exHistory().filter(h => sameEx(h.name, name) && h.done != null).slice(-1)[0] || null;
+/* Övningarna för ett pass: coachens för den dagen om det finns, annars mallen. */
+function workoutExercises(p, day, type) {
+  const pin = p?.pins?.[day];
+  return clone(pin?.type === type && pin.exercises?.length ? pin.exercises : db.templates[type] || []);
+}
+/* Förifyllt i loggen: planerad vikt, och förra gångens reps om vikten är densamma (annars nedre gränsen). */
+const prefillEx = list => list.map(x => {
+  if (x.done != null) return x;
+  const last = lastEx(x.name);
+  return { ...x, done: last && (last.kg ?? null) === (x.kg ?? null) ? last.done : repNums(x.reps)[0] ?? null };
+});
 function doneEntries(p) {
   const main = Object.entries(p.days).map(([k, e]) => ({ day: +k, ...e }));
   const extra = Object.entries(p.extras || {}).flatMap(([k, list]) => list.map((e, i) => ({ day: +k, x: i, ...e })));
@@ -254,7 +310,7 @@ function dueCheckin(p) {
 /* ---------- Gränssnitt: ramverk ---------- */
 let tab = 'idag';
 let calPid = null;
-const drafts = { A: null, B: null };
+const drafts = { A: null, B: null, C: null };
 
 function render() {
   $$('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
@@ -280,10 +336,23 @@ function closeSheet() { $$('.sheet-bg').forEach(x => x.remove()); }
 
 const stepper = (name, v) => `<div class="stepper" data-name="${name}"><button type="button" data-step="-1">−</button><output>${v ?? 0}</output><button type="button" data-step="1">+</button></div>`;
 const rpeChips = v => `<div class="chips rpe">${Array.from({ length: 10 }, (_, i) => `<button type="button" data-val="${i + 1}" class="${v === i + 1 ? 'on' : ''}">${i + 1}</button>`).join('')}</div>`;
-const typeChips = v => `<div class="chips types" data-req="1">${['A', 'B', 'run'].map(k => `<button type="button" data-val="${k}" class="${v === k ? 'on' : ''}">${TYPES[k].label}</button>`).join('')}</div>`;
+const typeChips = v => `<div class="chips types" data-req="1">${['A', 'B', 'C', 'run'].map(k => `<button type="button" data-val="${k}" class="${v === k ? 'on' : ''}">${TYPES[k].label}</button>`).join('')}</div>`;
 const readChips = (root, sel) => { const b = $(sel + ' button.on', root); return b ? b.dataset.val : null; };
-const exList = list => `<ul class="exlist">${list.map(x => `<li><span>${esc(x.name)}</span><span>${esc(x.reps)}</span></li>`).join('')}</ul>`;
-const typeClass = t => 'c-' + (t === 'run' ? 'run' : t === 'B' ? 'b' : 'a');
+/* Planerat: "8–12 per arm · 20 kg". Genomfört: "20 kg × 12". Äldre pass: bara reps. */
+const exRight = x => x.done != null ? `${kgTxt(x.kg)} × ${x.done}` : `${x.reps || ''}${x.kg !== undefined ? `${x.reps ? ' · ' : ''}${kgTxt(x.kg)}` : ''}`;
+const exList = list => `<ul class="exlist">${list.map(x => `<li><span>${esc(x.name)}</span><span>${esc(exRight(x))}</span></li>`).join('')}</ul>`;
+const typeClass = t => 'c-' + (t === 'run' ? 'run' : t === 'B' ? 'b' : t === 'C' ? 'c' : 'a');
+/* Vikt och reps per övning när passet loggas. */
+const exFields = list => `<label class="lbl">Vikt och reps per runda</label><div class="exlog">${list.map((x, i) => `<div class="exrow">
+    <span>${esc(x.name)}<small>${esc(x.reps || '')}</small></span>
+    <input data-exi="${i}" data-f="kg" inputmode="decimal" placeholder="kv" aria-label="Vikt kg" value="${x.kg != null ? fmtN(x.kg) : ''}"><em>kg</em>
+    <input data-exi="${i}" data-f="done" inputmode="numeric" placeholder="reps" aria-label="Reps" value="${x.done ?? ''}"></div>`).join('')}</div>
+  <p class="note">Tom vikt = kroppsvikt. Reps = det du oftast klarade per runda.</p>`;
+const readEx = (root, list) => list.map((x, i) => ({
+  name: x.name, reps: x.reps,
+  kg: num($(`[data-exi="${i}"][data-f=kg]`, root)?.value),
+  done: num($(`[data-exi="${i}"][data-f=done]`, root)?.value),
+}));
 
 function entryLine(e) {
   if (e.status === 'rest') return { s1: 'Vilodag', s2: '' };
@@ -316,10 +385,10 @@ function viewIdag() {
       <label class="lbl">Upplägg</label>
       <div class="chips" data-req="1" id="program">${Object.entries(PROGRAMS).map(([k, v]) => `<button type="button" data-val="${k}" class="${k === prog ? 'on' : ''}">${v}</button>`).join('')}</div>
       <div data-prog="hybrid" ${prog === 'hybrid' ? '' : 'hidden'}>
-        <p class="muted">Kettlebell 16 kg, 20 minuter. Löpning däremellan.</p>
-        <div class="cycle"><span class="pill c-a">PASS A</span><span class="pill c-run">LÖP</span><span class="pill c-b">PASS B</span><span class="pill c-run">LÖP</span></div>
+        <p class="muted">Kettlebell 16 och 20 kg, 20 minuter. Löpning däremellan.</p>
+        <div class="cycle"><span class="pill c-a">A</span><span class="pill c-run">LÖP</span><span class="pill c-b">B</span><span class="pill c-run">LÖP</span><span class="pill c-c">C</span><span class="pill c-run">LÖP</span></div>
         <label class="lbl">Första passet</label>
-        <div class="chips types" data-req="1" id="firstType">${['A', 'run', 'B'].map(k => `<button type="button" data-val="${k}" class="${k === 'A' ? 'on' : ''}">${TYPES[k].label}</button>`).join('')}</div>
+        <div class="chips types" data-req="1" id="firstType">${['A', 'run', 'B', 'C'].map(k => `<button type="button" data-val="${k}" class="${k === 'A' ? 'on' : ''}">${TYPES[k].label}</button>`).join('')}</div>
       </div>
       <div data-prog="streak" ${prog === 'streak' ? '' : 'hidden'}>
         <p class="muted">En löprunda varje dag. Kettlebellpass lägger du till när du vill.</p>
@@ -365,7 +434,7 @@ function viewIdag() {
       <div class="row" style="justify-content:space-between"><button class="link" data-act="switchType" data-day="${d}">Byt pass</button>
       <button class="link" data-act="setStatus" data-day="${d}" data-status="rest">Vilodag idag</button></div>`;
   } else {
-    body = exList(db.templates[type]) + `<button class="btn big" data-act="startWorkout" data-day="${d}" data-type="${type}">STARTA ${TYPES[type].label.toUpperCase()}</button>
+    body = exList(workoutExercises(p, d, type)) + `<button class="btn big" data-act="startWorkout" data-day="${d}" data-type="${type}">STARTA ${TYPES[type].label.toUpperCase()}</button>
       <div class="row" style="justify-content:space-between"><button class="link" data-act="logForm" data-day="${d}" data-type="${type}">Logga utan timer</button>
       <button class="link" data-act="switchType" data-day="${d}">Byt pass</button>
       <button class="link" data-act="setStatus" data-day="${d}" data-status="rest">Vila</button></div>`;
@@ -437,7 +506,7 @@ function viewKalender() {
   const sel = db.periods.length > 1
     ? `<select data-calpid>${db.periods.map(q => `<option value="${q.id}" ${q.id === p.id ? 'selected' : ''}>${esc(q.name)}</option>`).join('')}</select>` : '';
   return `<div class="calhead"><h2>Kalender</h2>${sel}</div>
-    <div class="legend"><span><i style="background:var(--blue)"></i>Pass A</span><span><i style="background:var(--purple)"></i>Pass B</span><span><i style="background:var(--orange)"></i>Löpning</span><span><i style="background:var(--green)"></i>Genomfört</span><span><i style="background:var(--grey)"></i>Vila</span><span><i style="border:1.5px solid var(--red)"></i>Ej genomfört</span>${pl.some(x => x.coach && x.state === 'planned') ? '<span><i class="coachdot"></i>Coachens förslag</span>' : ''}</div>
+    <div class="legend"><span><i style="background:var(--blue)"></i>Pass A</span><span><i style="background:var(--purple)"></i>Pass B</span><span><i style="background:var(--teal)"></i>Pass C</span><span><i style="background:var(--orange)"></i>Löpning</span><span><i style="background:var(--green)"></i>Genomfört</span><span><i style="background:var(--grey)"></i>Vila</span><span><i style="border:1.5px solid var(--red)"></i>Ej genomfört</span>${pl.some(x => x.coach && x.state === 'planned') ? '<span><i class="coachdot"></i>Coachens förslag</span>' : ''}</div>
     <div class="cal">${grid}</div>
     <p class="note">Start ${fmtDate(p.startDate)}. Tryck på en dag för att registrera eller ändra. Kalendern växer vecka för vecka.</p>`;
 }
@@ -502,6 +571,35 @@ function checkinBlock(p, w) {
       <div><b>${hmm(T.sec)}</b><small>träningstid</small></div>
     </div>${c.note ? `<p class="note">${esc(c.note)}</p>` : ''}</div>`;
 }
+/* Progression per övning: senaste vikt × reps, förändring sedan första passet och en kurva. */
+let exSel = null;
+function progressionHtml() {
+  const hist = exHistory().filter(h => h.done != null);
+  if (!hist.length) return `<section class="card"><h3>Progression per övning</h3><p class="empty">Logga vikt och reps i ett styrkepass så syns utvecklingen här.</p></section>`;
+  const names = [];
+  for (const h of hist) if (!names.some(n => sameEx(n, h.name))) names.push(h.name);
+  const order = STRENGTH.flatMap(k => db.templates[k].map(x => x.name));
+  names.sort((a, b) => ((order.findIndex(n => sameEx(n, a)) + 1) || 99) - ((order.findIndex(n => sameEx(n, b)) + 1) || 99));
+  const vol = h => (h.kg != null ? h.kg * h.done : h.done);
+  const rows = names.map(n => {
+    const l = hist.filter(h => sameEx(h.name, n));
+    const a = l[0], z = l[l.length - 1];
+    let ch = '';
+    if (l.length > 1) {
+      const bits = [];
+      if ((z.kg ?? 0) !== (a.kg ?? 0)) bits.push(`${signed((z.kg ?? 0) - (a.kg ?? 0))} kg`);
+      if (z.done !== a.done) bits.push(`${signed(z.done - a.done, 0)} reps`);
+      ch = bits.length ? bits.join(', ') : 'oförändrat';
+    }
+    return `<div class="meas"><span>${esc(n)}<small class="muted"> · ${l.length} pass</small></span><span>${esc(kgTxt(z.kg))} × ${z.done}${ch ? `<small class="${vol(z) > vol(a) ? 'good' : 'muted'}"> (${esc(ch)})</small>` : ''}</span></div>`;
+  }).join('');
+  const sel = names.find(n => exSel && sameEx(n, exSel)) || names[0];
+  const pts = hist.filter(h => sameEx(h.name, sel)).map(h => ({ label: fmtShort(h.date), y: vol(h) }));
+  return `<section class="card"><h3>Progression per övning</h3>${rows}
+    <label class="lbl">Kurva</label><select data-exsel>${names.map(n => `<option ${n === sel ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
+    ${lineChart(pts, { color: 'var(--teal)', fmt: v => fmtN(v, 0) })}
+    <p class="note">Vikt × reps per runda (kroppsvikt: reps). Progression: teknik, fler reps, tyngre klocka, sedan fler rundor.</p></section>`;
+}
 function viewStatistik() {
   const p = active();
   const meas = sortedMeas();
@@ -524,6 +622,7 @@ function viewStatistik() {
       <section class="card"><h3>Kroppsvikt (kg)</h3>${lineChart(meas.filter(m => m.weight != null).map(m => ({ label: fmtShort(m.date), y: m.weight })), { color: 'var(--green)' })}
         <button class="btn" style="--c:var(--text)" data-act="measForm">+ Registrera vikt och midja</button></section>
       <section class="card"><h3>Midjemått (cm)</h3>${lineChart(meas.filter(m => m.waist != null).map(m => ({ label: fmtShort(m.date), y: m.waist })), { color: 'var(--blue)' })}</section>
+      ${progressionHtml()}
       <section class="card"><h3>Kettlebellrundor per pass</h3>${barChart(str.map(e => ({ label: 'D' + e.day, value: e.rounds || 0 })), { color: 'var(--purple)', fmt: v => v })}</section>
       <section class="card"><h3>Genomförda pass per vecka</h3>${barChart(wk.map(w => ({ label: w.label, value: w.pass })), { color: 'var(--green)', fmt: v => v })}</section>
       <section class="card"><h3>Löpdistans per vecka (km)</h3>${barChart(wk.map(w => ({ label: w.label, value: Math.round(w.km * 10) / 10 })), { color: 'var(--orange)' })}</section>
@@ -556,16 +655,17 @@ function tplEditor(k) {
     ${list.map((x, i) => `<div class="tplrow">
       <input data-tpl="${k}" data-i="${i}" data-f="name" value="${esc(x.name)}" placeholder="Övning">
       <input class="reps" data-tpl="${k}" data-i="${i}" data-f="reps" value="${esc(x.reps)}" placeholder="Reps">
+      <input class="kg" data-tpl="${k}" data-i="${i}" data-f="kg" inputmode="decimal" value="${x.kg != null && x.kg !== '' ? esc(typeof x.kg === 'number' ? fmtN(x.kg) : x.kg) : ''}" placeholder="kv" aria-label="Vikt kg">
       <button class="icon" data-act="tplUp" data-k="${k}" data-i="${i}" aria-label="Flytta upp">↑</button>
       <button class="icon" data-act="tplDel" data-k="${k}" data-i="${i}" aria-label="Ta bort">×</button></div>`).join('')}
     <div class="row"><button class="btn2" data-act="tplAdd" data-k="${k}">+ Övning</button><button class="btn2" data-act="tplReset" data-k="${k}">Standard</button></div>
-    <button class="btn" style="--c:${k === 'A' ? 'var(--blue)' : 'var(--purple)'}" data-act="tplSave" data-k="${k}">Spara ${TYPES[k].label}</button>
-    <p class="note">Gäller kommande pass. Sparad historik ändras inte.</p></section>`;
+    <button class="btn" style="--c:${{ A: 'var(--blue)', B: 'var(--purple)', C: 'var(--teal)' }[k]}" data-act="tplSave" data-k="${k}">Spara ${TYPES[k].label}</button>
+    <p class="note">Övning, reps och vikt i kg (tomt = kroppsvikt). Gäller kommande pass. Sparad historik ändras inte.</p></section>`;
 }
 function viewInstallningar() {
   const p = active();
   return `<h2>Inställningar</h2>
-    ${tplEditor('A')}${tplEditor('B')}
+    ${STRENGTH.map(tplEditor).join('')}
     <section class="card"><h3>Signaler</h3>
       <label class="switch"><span>Ljud</span><input type="checkbox" data-setting="sound" ${db.settings.sound ? 'checked' : ''}></label>
       <label class="switch"><span>Vibration <small class="muted">(om enheten stöder det)</small></span><input type="checkbox" data-setting="vibrate" ${db.settings.vibrate ? 'checked' : ''}></label>
@@ -685,16 +785,24 @@ const todaysSuggestion = () => (coach.gpt || [])
   .sort((a, b) => b.created.localeCompare(a.created))[0] || null;
 /* Vilket pass i cykeln ett förslag gäller: "Pass A"/"Pass B" i rubriken eller passnamnet,
    löpning om garmin-blocket är ett löppass eller rubriken nämner löpning. Annars null (vila m.m.). */
-function sugType(g) {
+function sugSpec(g) {
   const block = (g.body.match(/```garmin\s*([\s\S]*?)```/) || [])[1];
-  let w = null;
-  try { w = block ? JSON.parse(block) : null; } catch { /* trasigt block: gå på rubriken */ }
+  try { return block ? JSON.parse(block) : null; } catch { return null; } // trasigt block: gå på rubriken
+}
+function sugType(g) {
+  const w = sugSpec(g);
+  if (['A', 'B', 'C', 'run'].includes(w?.pass)) return w.pass;
   const txt = `${g.title.replace(/^förslag[^:]*:/i, '')} ${w?.name || ''}`;
   if (/\bpass\s*a\b/i.test(txt)) return 'A';
   if (/\bpass\s*b\b/i.test(txt)) return 'B';
+  if (/\bpass\s*c\b/i.test(txt)) return 'C';
   if (w?.sport === 'running' || /löp|intervall|tempo|jogg/i.test(txt)) return 'run';
   return null;
 }
+/* Coachens övningar i garmin-blocket: [{ name, reps, kg }] där kg null = kroppsvikt. */
+const sugExercises = w => Array.isArray(w?.exercises) && w.exercises.some(x => x?.name)
+  ? w.exercises.filter(x => x?.name).slice(0, 12).map(x => ({ name: String(x.name).slice(0, 60), reps: String(x.reps ?? '').slice(0, 30), kg: num(x.kg) }))
+  : null;
 /* Lägger in coachens förslag i kalendern: dagen låses till förslagets pass och cykeln fortsätter
    därifrån. Varje förslag används en gång (så att "Byt pass" efteråt respekteras). Dagar som redan
    har ett registrerat pass, och dagar bakåt i tiden, rörs inte. Returnerar true om något ändrats. */
@@ -715,8 +823,10 @@ function applySuggestions() {
   for (const g of list) {
     seen.add(g.number); changed = true;
     const date = sugDate(g), type = sugType(g), day = diffDays(p.startDate, date) + 1;
+    const w = sugSpec(g), ex = STRENGTH.includes(type) ? sugExercises(w) : null;
+    if (ex && w.save_template === true) db.templates[type] = ex; // coachen justerar mallen för kommande pass
     if (!type || date < t || day < 1 || p.days[day]) continue;
-    p.pins[day] = { type, n: g.number };
+    p.pins[day] = { type, n: g.number, ...(ex ? { exercises: ex } : {}) };
   }
   db.coachSeen = [...seen].slice(-100);
   return changed;
@@ -855,7 +965,6 @@ function suggestion(p, type) {
   const rec = recovery();
   const level = rec && !rec.stale ? rec.level : 'green';
   const done = doneEntries(p);
-  const lastOf = t => done.filter(e => e.type === t).slice(-1)[0];
   const out = { level, reasons: rec?.reasons || [], stale: !rec || rec.stale, title: '', lines: [] };
 
   if (type === 'run') {
@@ -880,21 +989,28 @@ function suggestion(p, type) {
       }
     } else {
       out.title = 'Lugn löpning';
-      out.lines = ['30–40 min i pratfart (zon 2).', 'Avsluta gärna med 4 × 20 s stegringar om benen känns pigga.'];
+      out.lines = ['30–40 min i pratfart, RPE 3–4. Inget fartmål.', 'Avsluta gärna med 4 × 20 s stegringar om benen känns pigga.'];
     }
   } else {
-    const last = lastOf(type);
-    const r0 = last?.rounds;
+    // Progression i ordning: teknik → fler reps → tyngre klocka → fler rundor. Bara pass i nya strukturen räknas.
+    const last = done.filter(e => e.type === type && e.tpl === 2).slice(-1)[0];
     const hardLast = last?.rpe != null && last.rpe >= 9;
+    const top = (last?.exercises || []).filter(x => x.done != null && repNums(x.reps).length && x.done >= Math.max(...repNums(x.reps)));
     if (level === 'red') {
       out.title = 'Vila eller rörlighet';
       out.lines = ['Hoppa över kettlebellpasset idag.', '10–15 min lätt rörlighet eller en promenad räcker.'];
     } else if (level === 'yellow') {
       out.title = `${TYPES[type].label}, lugnare`;
-      out.lines = [r0 ? `Sikta på ${Math.max(1, r0 - 1)}–${r0} rundor (förra: ${r0}).` : 'Kör i lugnt tempo, fokus på teknik.', 'Håll RPE runt 6–7 och ta gärna lite längre vila.', type === 'B' ? 'Lugnare swings, inga maxförsök.' : 'Hoppa över halos och uppercuts om det känns tungt.'];
+      out.lines = ['Samma vikter som förra gången och 3–4 reps kvar i tanken.', 'Ta gärna lite längre vila, RPE runt 6–7.', type === 'C' ? 'Lugnare swings, inga maxförsök.' : 'Fokus på teknik och fullt rörelseomfång.'];
     } else {
       out.title = TYPES[type].label;
-      out.lines = [r0 ? (hardLast ? `Sikta på ${r0} rundor igen (förra var tung, RPE ${last.rpe}).` : `Sikta på ${r0 + 1} rundor (förra: ${r0}).`) : 'Sikta på 4–5 rundor med bra teknik.', 'Vila 60 s mellan rundorna, teknik före antal.'];
+      out.lines = [
+        !last ? 'Första passet: hitta en vikt där du har 1–3 reps kvar i varje övning.'
+          : hardLast ? `Förra passet var tungt (RPE ${last.rpe}): samma vikter, sikta på samma reps med bättre teknik.`
+          : top.length ? `Toppen av intervallet förra gången: ${top.slice(0, 3).map(x => `${x.name} (${kgTxt(x.kg)} × ${x.done})`).join(', ')}. Prova tyngre klocka där.`
+          : 'Sikta på 1–2 reps mer än förra gången i några övningar, samma vikt.',
+        'Kontrollerade reps, 60 s vila mellan rundorna. Teknik före antal rundor.',
+      ];
     }
   }
   return out;
@@ -1037,8 +1153,8 @@ function openDay(pid, day) {
   sheet(html);
 }
 
-function strengthFields(v, showTime) {
-  return `<label class="lbl">Rundor</label>${stepper('rounds', v.rounds ?? 0)}
+function strengthFields(v, showTime, exercises) {
+  return `${exercises ? exFields(exercises) : ''}<label class="lbl">Rundor</label>${stepper('rounds', v.rounds ?? 0)}
     ${showTime ? `<label class="lbl">Tid (minuter)</label><input id="fTime" inputmode="numeric" value="${Math.round((v.durationSec ?? WORK_SEC) / 60)}">` : ''}
     <label class="lbl">Upplevd ansträngning (1–10)</label>${rpeChips(v.rpe)}
     <label class="lbl">Kommentar</label><textarea id="fComment" rows="2" placeholder="Hur kändes det?">${esc(v.comment || '')}</textarea>`;
@@ -1070,7 +1186,10 @@ function logForm(pid, day, type, x) {
       <label class="lbl">Upplevd ansträngning (1–10)</label>${rpeChips(prev?.rpe)}
       <label class="lbl">Kommentar</label><textarea id="fComment" rows="2" placeholder="Hur kändes det?">${esc(prev?.comment || '')}</textarea>`;
   } else {
-    html += strengthFields(prev || { rounds: 4 }, true);
+    // Äldre pass (före Push/Pull/Legs) behåller sina övningar; nya pass loggar vikt och reps.
+    const legacy = ex?.status === 'done' && ex.type === type && ex.tpl !== 2 && ex.exercises;
+    logForm.list = legacy ? null : prefillEx(prev?.tpl === 2 && prev.exercises ? clone(prev.exercises) : workoutExercises(p, day, type));
+    html += strengthFields(prev || { rounds: 4 }, true, logForm.list);
   }
   html += `<button class="btn big" style="--c:var(--green)" data-act="saveLog" data-pid="${p.id}" data-day="${day}" data-type="${type}" data-x="${x ?? ''}">SPARA</button>`;
   const s = sheet(html);
@@ -1096,7 +1215,9 @@ function saveLog(el) {
     const timeSec = Math.round((num($('#rMin', s).value) || 0) * 60 + (num($('#rSec', s).value) || 0));
     entry = { status: 'done', type, kind: readChips(s, '.kind') || 'easy', km, timeSec: timeSec || null, hr: num($('#rHr', s).value), rpe: num(readChips(s, '.rpe')), comment: $('#fComment', s).value.trim() };
   } else {
-    entry = { status: 'done', type, ...readStrength(s), exercises: prev?.status === 'done' && prev.type === type && prev.exercises ? prev.exercises : clone(db.templates[type]) };
+    entry = logForm.list
+      ? { status: 'done', type, ...readStrength(s), tpl: 2, exercises: readEx(s, logForm.list) }
+      : { status: 'done', type, ...readStrength(s), exercises: prev.exercises };
   }
   putEntry(p, day, x, { ...entry, date: dateOf(p, day), savedAt: Date.now() });
   save(); closeSheet(); render();
@@ -1175,7 +1296,7 @@ const wRest = () => (W.restEndsAt ? Math.max(0, W.restEndsAt - wNow()) : 0);
 function startWorkout(type, day, extra = false) {
   ensureAudio();
   const p = active();
-  W = { periodId: p.id, day, type, extra, exercises: clone(db.templates[type]), phase: 'ready' };
+  W = { periodId: p.id, day, type, extra, exercises: workoutExercises(extra ? null : p, day, type), phase: 'ready' };
   saveW();
   renderW();
 }
@@ -1190,7 +1311,7 @@ function renderW() {
     box.innerHTML = `<div class="wrap">${top}
       <div class="w-hero"><div class="w-label">20 MINUTER</div><div class="w-big">20:00</div><div class="w-sub">Börja med en kort uppvärmning, 2–3 minuter.</div></div>
       <div class="w-ex">${exList(W.exercises)}</div>
-      <p class="note">Alla övningar i en runda, vila 60 s, upprepa. Vilan ingår i tiden. Teknik före antal rundor. Hoppa över halos och uppercuts om vikten är för tung.</p>
+      <p class="note">Alla övningar i en runda, vila 60 s, upprepa tills tiden är slut. Kontrollerade reps med fullt rörelseomfång och 1–3 reps kvar i tanken. Teknik och muskelbelastning före antal rundor.${W.type === 'C' ? ' Swings explosivt, inte till utmattning.' : ''}</p>
       <div class="w-actions"><button class="btn big" data-act="wStart">STARTA</button>
       <div class="row"><button class="btn2" data-act="wCancel">Avbryt</button></div></div></div>`;
     return;
@@ -1200,7 +1321,7 @@ function renderW() {
     stopTick(); wake(false);
     box.innerHTML = `<div class="wrap">${top}
       <div class="w-hero"><div class="w-label" style="color:var(--green)">KLART</div><div class="w-big">${W.rounds}</div><div class="w-sub">rundor · ${mmss(W.durationSec)}</div></div>
-      <div class="sheet" style="border-radius:20px;border:1px solid var(--line);padding-top:4px">${strengthFields({ rounds: W.rounds }, false)}
+      <div class="sheet" style="border-radius:20px;border:1px solid var(--line);padding-top:4px">${strengthFields({ rounds: W.rounds }, false, prefillEx(W.exercises))}
       <button class="btn big" style="--c:var(--green)" data-act="wSave">SPARA PASSET</button></div>
       <div class="row"><button class="link" data-act="wDiscard">Kasta passet</button></div></div>`;
     return;
@@ -1272,7 +1393,7 @@ const ACTS = {
   startPeriod: () => {
     const sd = $('#startDate')?.value || today();
     const program = readChips(document, '#program') || 'hybrid';
-    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, program, startDate: sd, createdAt: Date.now(), days: {}, checkins: {}, shifts: {} };
+    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, program, startDate: sd, createdAt: Date.now(), days: {}, checkins: {}, shifts: {}, extras: {}, pins: {}, cycleV2From: 1 };
     if (program === 'hybrid') shiftTo(p, 1, readChips(document, '#firstType') || 'A');
     const rs = program === 'streak' && $('#useRunstreak')?.checked ? runstreakLocal() : null;
     const n = rs ? importRunstreak(p, rs) : 0;
@@ -1310,7 +1431,7 @@ const ACTS = {
   },
   newPeriod: () => {
     if (!confirm('Starta en ny period från idag? Den nuvarande sparas i historiken.')) return;
-    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, startDate: today(), createdAt: Date.now(), days: {}, checkins: {}, shifts: {} };
+    const p = { id: uid(), name: `Period ${db.periods.length + 1}`, startDate: today(), createdAt: Date.now(), days: {}, checkins: {}, shifts: {}, extras: {}, pins: {}, cycleV2From: 1 };
     db.periods.push(p); db.activePeriodId = p.id; save();
     tab = 'idag'; render(); toast('Ny period startad');
   },
@@ -1368,13 +1489,13 @@ const ACTS = {
     }
     save(); closeSheet(); render(); toast('Avstämning sparad');
   },
-  tplAdd: el => { drafts[el.dataset.k].push({ name: '', reps: '' }); redrawTpl(el.dataset.k); },
+  tplAdd: el => { drafts[el.dataset.k].push({ name: '', reps: '', kg: '' }); redrawTpl(el.dataset.k); },
   tplDel: el => { drafts[el.dataset.k].splice(+el.dataset.i, 1); redrawTpl(el.dataset.k); },
   tplUp: el => { const l = drafts[el.dataset.k], i = +el.dataset.i; if (i > 0) [l[i - 1], l[i]] = [l[i], l[i - 1]]; redrawTpl(el.dataset.k); },
   tplReset: el => { drafts[el.dataset.k] = clone(DEFAULT_TEMPLATES[el.dataset.k]); redrawTpl(el.dataset.k); },
   tplSave: el => {
     const k = el.dataset.k;
-    const list = drafts[k].map(x => ({ name: x.name.trim(), reps: x.reps.trim() })).filter(x => x.name);
+    const list = drafts[k].map(x => ({ name: String(x.name).trim(), reps: String(x.reps).trim(), kg: num(x.kg) })).filter(x => x.name);
     if (!list.length) { toast('Minst en övning'); return; }
     db.templates[k] = list; drafts[k] = null; save(); redrawTpl(k); toast(`${TYPES[k].label} sparat`);
   },
@@ -1455,7 +1576,7 @@ const ACTS = {
     const box = $('#workout');
     const p = getP(W.periodId);
     const f = readStrength(box);
-    putEntry(p, W.day, W.extra ? 'new' : null, { status: 'done', type: W.type, rounds: f.rounds, rpe: f.rpe, comment: f.comment, durationSec: W.durationSec, exercises: W.exercises, date: dateOf(p, W.day), savedAt: Date.now() });
+    putEntry(p, W.day, W.extra ? 'new' : null, { status: 'done', type: W.type, rounds: f.rounds, rpe: f.rpe, comment: f.comment, durationSec: W.durationSec, tpl: 2, exercises: readEx(box, W.exercises), date: dateOf(p, W.day), savedAt: Date.now() });
     save(); W = null; saveW(); renderW(); render(); toast('Passet sparat');
   },
   wDiscard: () => { if (!confirm('Kasta passet utan att spara?')) return; W = null; saveW(); renderW(); render(); },
@@ -1491,6 +1612,7 @@ document.addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.setting) { db.settings[t.dataset.setting] = t.checked; save(); }
   if (t.matches('[data-calpid]')) { calPid = t.value; render(); }
+  if (t.matches('[data-exsel]')) { exSel = t.value; render(); }
   if (t.id === 'importFile' && t.files[0]) {
     t.files[0].text().then(txt => {
       let r;

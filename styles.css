@@ -7,6 +7,7 @@
   --muted: #8d8d96;
   --blue: #3b82f6;
   --purple: #a855f7;
+  --teal: #14b8a6;
   --orange: #ff7a1a;
   --green: #22c55e;
   --grey: #4b4b53;
@@ -74,7 +75,7 @@ h3 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
 .today .type { font-size: 13px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--c); }
 .today .title { font-size: 30px; font-weight: 900; margin: 2px 0 2px; }
 .today .sub { color: var(--muted); margin-bottom: 12px; }
-.c-a { --c: var(--blue); } .c-b { --c: var(--purple); } .c-run { --c: var(--orange); }
+.c-a { --c: var(--blue); } .c-b { --c: var(--purple); } .c-c { --c: var(--teal); } .c-run { --c: var(--orange); }
 .c-done { --c: var(--green); } .c-rest { --c: var(--grey); } .c-skipped { --c: var(--red); }
 
 .exlist { list-style: none; margin: 0 0 4px; padding: 0; }
@@ -124,7 +125,7 @@ h3 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
 }
 .cell b { font-size: 15px; font-weight: 800; line-height: 1; }
 .cell span { font-size: 10px; font-weight: 600; opacity: 0.9; margin-top: 3px; }
-.cell.a { background: var(--blue); } .cell.b { background: var(--purple); } .cell.run { background: var(--orange); color: #000; }
+.cell.a { background: var(--blue); } .cell.b { background: var(--purple); } .cell.c { background: var(--teal); color: #000; } .cell.run { background: var(--orange); color: #000; }
 .cell.future { opacity: 0.55; }
 .cell.done { background: var(--green); color: #000; }
 .cell.rest { background: var(--grey); }
@@ -153,6 +154,7 @@ h3 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
 .chips button.on { background: var(--text); color: #000; border-color: var(--text); }
 .chips.types button.on[data-val=A] { background: var(--blue); border-color: var(--blue); color: #fff; }
 .chips.types button.on[data-val=B] { background: var(--purple); border-color: var(--purple); color: #fff; }
+.chips.types button.on[data-val=C] { background: var(--teal); border-color: var(--teal); color: #000; }
 .chips.types button.on[data-val=run] { background: var(--orange); border-color: var(--orange); }
 .stepper { display: flex; align-items: center; gap: 14px; }
 .stepper button { width: 56px; height: 56px; border-radius: 16px; border: 1px solid var(--line); background: var(--s2); font-size: 26px; font-weight: 700; }
@@ -192,6 +194,14 @@ h3 { font-size: 17px; font-weight: 700; margin-bottom: 10px; }
 .tplrow input { padding: 11px 10px; }
 .tplrow input:first-child { flex: 1 1 100%; font-weight: 600; }
 .tplrow input.reps { flex: 1; width: auto; }
+.tplrow input.kg { flex: 0 0 64px; width: 64px; text-align: center; }
+/* Vikt och reps per övning i loggen */
+.exlog { display: flex; flex-direction: column; gap: 8px; }
+.exrow { display: grid; grid-template-columns: 1fr 64px auto 64px; align-items: center; gap: 6px; }
+.exrow span { font-weight: 600; font-size: 14px; line-height: 1.2; min-width: 0; }
+.exrow span small { display: block; color: var(--muted); font-weight: 400; font-size: 12px; }
+.exrow input { padding: 10px 6px; text-align: center; }
+.exrow em { font-style: normal; color: var(--muted); font-size: 12px; }
 .switch { display: flex; align-items: center; justify-content: space-between; padding: 12px 0; border-top: 1px solid var(--line); }
 .switch:first-of-type { border-top: 0; }
 .switch input { width: 50px; height: 30px; appearance: none; -webkit-appearance: none; background: var(--grey); border-radius: 15px; position: relative; border: 0; padding: 0; transition: background .15s; }

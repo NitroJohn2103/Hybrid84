@@ -1,8 +1,8 @@
 # HYBRID 84
 
-Ett pass i taget. Träningsapp för kettlebell (16 kg, 20 minuter) och lugn löpning.
+Ett pass i taget. Träningsapp för kettlebell (16 och 20 kg, 20 minuter, Push/Pull/Legs) och löpning. Vikt och reps loggas per övning, och progressionen visas under Statistik.
 
-Cykeln är **Pass A → Löpning → Pass B → Löpning** och pågår utan slutdatum. Den går bara
+Cykeln är **Pass A (bröst, axlar, triceps) → Löpning → Pass B (rygg, biceps, mage) → Löpning → Pass C (ben, säte) → Löpning** och pågår utan slutdatum. Den går bara
 vidare när ett pass är genomfört, så vilodagar och missade dagar skjuter nästa pass framåt.
 
 - Statisk PWA: `index.html`, `app.js`, `styles.css`, `sw.js`, `manifest.webmanifest`.
